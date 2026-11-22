@@ -9,7 +9,6 @@ itsdangerous>=2.1.0
 pyserial>=3.5
 Pillow>=10.0.0
 ultralytics>=8.0.0
-inference-sdk>=0.9.0
 
 # Testing & Client
 pytest>=8.0.0
