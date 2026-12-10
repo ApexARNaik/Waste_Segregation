@@ -20,20 +20,35 @@ htmlcov/
 
 # Local Environment Variables & Secrets
 .env
+.env.*
+!.env.example
 
 # SQLite Databases
 *.db
 *.db-journal
 *.db-wal
 *.db-shm
+*.sqlite
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
 data/*.db
 
+# Datasets & Roboflow Exports
+dataset_v2/
+dataset/
+datasets/
+*.zip
+*roboflow*
+
 # Model weights and training outputs
-models/
 runs/
 *.pt
+*.onnx
+*.tflite
 
 # Frontend build & dependencies
+node_modules/
 frontend/node_modules/
 frontend/dist/
 frontend/.vite/
@@ -44,6 +59,13 @@ data/images/raw/*
 data/images/predictions/*
 !data/images/raw/.gitkeep
 !data/images/predictions/.gitkeep
+
+# Logs & Temporary Files
+*.log
+*.tmp
+*.bak
+tmp/
+temp/
 
 # IDE / Editor Files
 .vscode/

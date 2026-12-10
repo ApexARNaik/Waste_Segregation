@@ -32,12 +32,13 @@ def parse_telemetry_line(raw_line: str) -> Optional[Dict[str, Any]]:
 
 class SensorSerialService:
     """
-    Serial manager for ESP32 DevKit V1 (Sensors & Actuators Controller).
+    Serial manager for Arduino Uno R3 (Sensors & Actuators Controller).
     Strictly independent from the ESP32-CAM serial worker.
-    Runs on its own COM port (default 115200 baud).
+    Runs on its own COM port (default 9600 baud for Arduino Uno stability).
     
     Provides:
       - Continuous non-blocking telemetry ingestion (JSON Lines)
+      - Native 10-bit ADC (0-1023) and scaled 12-bit (0-4095) raindrop moisture readings
       - Telemetry freshness and staleness tracking
       - Thread-safe command queue for motor control (Servo & Stepper)
       - Single-owner thread for serial port I/O
@@ -71,7 +72,8 @@ class SensorSerialService:
 
         # In-memory latest snapshots
         self._sensors: Dict[str, Any] = {
-            "rain_analog": None,
+            "rain_analog_raw": None,  # Native 10-bit ADC (0-1023)
+            "rain_analog": None,      # Scaled 12-bit ADC (0-4095)
             "rain_digital": None,
             "ir_raw": None,
             "ir_detected": None,
@@ -195,10 +197,23 @@ class SensorSerialService:
             self._last_telemetry_monotonic = time.monotonic()
             self._last_telemetry_iso = datetime.now(timezone.utc).isoformat()
 
-            # Update sensors
-            for key in ["rain_analog", "rain_digital", "ir_raw", "ir_detected", "inductive_raw", "metal_detected"]:
+            # Update sensors (handle native 10-bit rain_analog_raw and scaled 12-bit rain_analog)
+            for key in [
+                "rain_analog_raw",
+                "rain_analog",
+                "rain_digital",
+                "ir_raw",
+                "ir_detected",
+                "inductive_raw",
+                "metal_detected",
+            ]:
                 if key in data:
                     self._sensors[key] = data[key]
+
+            if "rain_analog_raw" in data and data["rain_analog_raw"] is not None and "rain_analog" not in data:
+                self._sensors["rain_analog"] = int(round(int(data["rain_analog_raw"]) * 4095 / 1023))
+            elif "rain_analog" in data and data["rain_analog"] is not None and "rain_analog_raw" not in data:
+                self._sensors["rain_analog_raw"] = int(round(int(data["rain_analog"]) * 1023 / 4095))
 
             # Update actuators
             for key in ["servo_angle", "stepper_angle_estimated", "stepper_speed_rpm", "stepper_busy"]:
@@ -313,6 +328,7 @@ class SensorSerialService:
                     "last_update": last_update,
                     "stale": stale,
                     "sensors": {
+                        "rain_analog_raw": None,
                         "rain_analog": None,
                         "rain_digital": None,
                         "ir_raw": None,
@@ -355,7 +371,7 @@ class SensorSerialService:
         """
         with self._lock:
             if not self._connected or not self._serial or not self._serial.is_open:
-                raise RuntimeError("ESP32 DevKit sensor controller is offline or disconnected.")
+                raise RuntimeError("Arduino Uno sensor controller is offline or disconnected.")
 
         event = threading.Event()
         cmd_str = f"{cmd_name} {value}".strip() if value is not None else cmd_name.strip()

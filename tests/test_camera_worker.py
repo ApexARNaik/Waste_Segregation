@@ -168,7 +168,26 @@ def test_capture_id_consistency_across_database_and_files(tmp_path):
         jpeg_bytes = buf.getvalue()
 
         worker = CameraSerialWorker()
-        result = worker.process_image_bytes(jpeg_bytes, source="test_consistent")
+
+        def fake_predict(image_path, capture_id, **kwargs):
+            pred_path = settings.PREDICTIONS_IMAGES_DIR / f"{capture_id}.jpg"
+            settings.PREDICTIONS_IMAGES_DIR.mkdir(parents=True, exist_ok=True)
+            Image.new("RGB", (640, 480), color=(255, 0, 0)).save(pred_path, format="JPEG")
+            return {
+                "status": "success",
+                "inference_state": "empty",
+                "detections": [],
+                "left_result": "empty",
+                "right_result": "empty",
+                "review_required": False,
+                "review_reasons": [],
+                "inference_duration_ms": 5.0,
+                "prediction_image_path": str(pred_path),
+                "model_id": "waste_models_v2",
+            }
+
+        with patch("app.camera.serial_worker.vision_service.predict", side_effect=fake_predict):
+            result = worker.process_image_bytes(jpeg_bytes, source="test_consistent")
 
         assert result["status"] == "success"
         assigned_id = result["capture_id"]

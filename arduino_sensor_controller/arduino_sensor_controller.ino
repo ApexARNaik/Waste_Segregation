@@ -1,0 +1,369 @@
+/*
+ * WasteSort AI V2 - Arduino Uno R3 Sensor & Actuator Controller
+ *
+ * Pin Configuration (Arduino Uno R3):
+ *   - Raindrop Sensor AO (10-bit ADC): A0
+ *   - Raindrop Sensor DO (Digital):    D2
+ *   - IR Obstacle Sensor (OUT):        D3 (active-LOW)
+ *   - Inductive Proximity Sensor:      D4 (NPN open-collector, active-LOW)
+ *   - ULN2003 Stepper IN1..IN4:        D5, D6, D7, D8
+ *   - Trap Door Servo Signal:          D11
+ *
+ * Serial Protocol:
+ *   - Baud rate: 9600 (provisional stable rate for Arduino Uno)
+ *   - Newline-delimited JSON Lines for telemetry (~500 ms) and command ACKs
+ *
+ * Safety:
+ *   - No automatic trap door opening or bin platform rotation on startup.
+ *   - No automatic sorting based on sensor readings.
+ *   - Optional servo detachment is disabled by default (holding torque preserved).
+ */
+
+#include <Servo.h>
+#include <stdlib.h>
+#include <string.h>
+
+// ================= CONFIGURATION =================
+
+#define SERIAL_BAUD 9600
+
+// Set to 1 to detach servo after movement (disabled by default to preserve trap door holding torque)
+#define DETACH_SERVO_ON_IDLE 0
+#define SERVO_SETTLE_MS 600
+
+// ================= PIN DEFINITIONS =================
+
+#define RAIN_ANALOG_PIN    A0
+#define RAIN_DIGITAL_PIN   2
+#define IR_PIN             3
+#define INDUCTIVE_PIN      4
+
+#define IN1_PIN            5
+#define IN2_PIN            6
+#define IN3_PIN            7
+#define IN4_PIN            8
+
+#define SERVO_PIN          11
+
+// ================= SERVO =================
+
+Servo trapServo;
+int servoAngle = 90;
+bool servoAttached = false;
+unsigned long servoMoveTime = 0;
+
+// ================= STEPPER (28BYJ-48 + ULN2003) =================
+
+const long STEPS_PER_REV = 2048;
+const byte stepPins[4] = { IN1_PIN, IN2_PIN, IN3_PIN, IN4_PIN };
+const byte stepSequence[4][4] = {
+  {1, 1, 0, 0},
+  {0, 1, 1, 0},
+  {0, 0, 1, 1},
+  {1, 0, 0, 1}
+};
+
+int stepIndex = 0;
+int stepDirection = 1;
+int stepperSpeed = 5;  // 1 to 10 RPM
+
+long stepsRemaining = 0;
+long completedSteps = 0;
+bool stepperBusy = false;
+
+unsigned long stepIntervalUs = 0;
+unsigned long lastStepTimeUs = 0;
+
+// ================= SENSORS =================
+
+int rainAnalogRaw = 0;  // Native 10-bit ADC (0-1023)
+int rainDigital = 1;
+int irRaw = 1;
+int inductiveRaw = 1;
+
+bool irDetected = false;
+bool metalDetected = false;
+
+unsigned long lastSensorTime = 0;
+unsigned long lastTelemetryTime = 0;
+
+const unsigned long SENSOR_INTERVAL_MS = 150;
+const unsigned long TELEMETRY_INTERVAL_MS = 500;
+
+// ================= SERIAL INPUT BUFFER =================
+
+char inputBuffer[64];
+byte inputLength = 0;
+bool inputOverflow = false;
+
+// ================= STEPPER HELPERS =================
+
+void releaseStepper() {
+  for (byte i = 0; i < 4; i++) {
+    digitalWrite(stepPins[i], LOW);
+  }
+}
+
+void setStepperSpeed(int rpm) {
+  stepperSpeed = constrain(rpm, 1, 10);
+  stepIntervalUs = 60000000UL / (STEPS_PER_REV * (unsigned long)stepperSpeed);
+}
+
+void updateStepper() {
+  if (!stepperBusy) return;
+
+  unsigned long now = micros();
+  if (now - lastStepTimeUs >= stepIntervalUs) {
+    lastStepTimeUs = now;
+    stepIndex = (stepIndex + stepDirection + 4) % 4;
+    for (byte i = 0; i < 4; i++) {
+      digitalWrite(stepPins[i], stepSequence[stepIndex][i]);
+    }
+    completedSteps += stepDirection;
+    stepsRemaining--;
+
+    if (stepsRemaining <= 0) {
+      stepperBusy = false;
+      releaseStepper();
+    }
+  }
+}
+
+// ================= SERVO HELPERS =================
+
+void moveServo(int angle) {
+  if (!servoAttached) {
+    trapServo.attach(SERVO_PIN);
+    servoAttached = true;
+  }
+  trapServo.write(angle);
+  servoAngle = angle;
+  servoMoveTime = millis();
+}
+
+void updateServoIdle() {
+#if DETACH_SERVO_ON_IDLE
+  if (servoAttached && (millis() - servoMoveTime >= SERVO_SETTLE_MS)) {
+    trapServo.detach();
+    servoAttached = false;
+  }
+#endif
+}
+
+// ================= SENSOR READING =================
+
+void readSensors() {
+  rainAnalogRaw = analogRead(RAIN_ANALOG_PIN);
+  rainDigital = digitalRead(RAIN_DIGITAL_PIN);
+  irRaw = digitalRead(IR_PIN);
+  inductiveRaw = digitalRead(INDUCTIVE_PIN);
+
+  irDetected = (irRaw == LOW);
+  metalDetected = (inductiveRaw == LOW);
+}
+
+// ================= TELEMETRY (JSON LINES) =================
+
+void sendTelemetry() {
+  long scaledRain12Bit = ((long)rainAnalogRaw * 4095L) / 1023L;
+  long estimatedAngle = (long)(completedSteps * 360.0 / STEPS_PER_REV);
+
+  Serial.print(F("{\"type\":\"telemetry\""));
+  Serial.print(F(",\"uptime_ms\":"));
+  Serial.print(millis());
+  Serial.print(F(",\"rain_analog_raw\":"));
+  Serial.print(rainAnalogRaw);
+  Serial.print(F(",\"rain_analog\":"));
+  Serial.print(scaledRain12Bit);
+  Serial.print(F(",\"rain_digital\":"));
+  Serial.print(rainDigital);
+  Serial.print(F(",\"ir_raw\":"));
+  Serial.print(irRaw);
+  Serial.print(F(",\"ir_detected\":"));
+  Serial.print(irDetected ? F("true") : F("false"));
+  Serial.print(F(",\"inductive_raw\":"));
+  Serial.print(inductiveRaw);
+  Serial.print(F(",\"metal_detected\":"));
+  Serial.print(metalDetected ? F("true") : F("false"));
+  Serial.print(F(",\"servo_angle\":"));
+  Serial.print(servoAngle);
+  Serial.print(F(",\"stepper_angle_estimated\":"));
+  Serial.print(estimatedAngle);
+  Serial.print(F(",\"stepper_speed_rpm\":"));
+  Serial.print(stepperSpeed);
+  Serial.print(F(",\"stepper_busy\":"));
+  Serial.print(stepperBusy ? F("true") : F("false"));
+  Serial.println(F("}"));
+}
+
+// ================= ACKNOWLEDGEMENT (JSON LINES) =================
+
+void sendAck(
+  const char* command,
+  long value,
+  bool success,
+  const __FlashStringHelper* message,
+  bool nullValue = false
+) {
+  Serial.print(F("{\"type\":\"ack\",\"command\":\""));
+  Serial.print(command);
+  Serial.print(F("\",\"value\":"));
+  if (nullValue) {
+    Serial.print(F("null"));
+  } else {
+    Serial.print(value);
+  }
+  Serial.print(F(",\"success\":"));
+  Serial.print(success ? F("true") : F("false"));
+  Serial.print(F(",\"message\":\""));
+  Serial.print(message);
+  Serial.println(F("\"}"));
+}
+
+// ================= COMMAND PARSING =================
+
+bool parseStrictLong(const char* str, long* outVal) {
+  if (!str || *str == '\0') return false;
+  char* endPtr = NULL;
+  long val = strtol(str, &endPtr, 10);
+  if (endPtr == str || *endPtr != '\0') return false;
+  *outVal = val;
+  return true;
+}
+
+void processCommand(char* line) {
+  char* command = strtok(line, " \t");
+  char* argument = strtok(NULL, " \t");
+  char* extra = strtok(NULL, " \t");
+
+  if (!command) return;
+
+  if (strcmp(command, "PING") == 0) {
+    sendAck("PING", 0, true, F("PONG - Arduino sensor controller ready"), true);
+    return;
+  }
+
+  bool isServo = (strcmp(command, "SERVO") == 0);
+  bool isStepper = (strcmp(command, "STEPPER") == 0);
+  bool isSpeed = (strcmp(command, "SPEED") == 0);
+
+  if (!isServo && !isStepper && !isSpeed) {
+    sendAck("UNKNOWN", 0, false, F("Unknown command"), true);
+    return;
+  }
+
+  if (!argument || extra != NULL) {
+    sendAck(command, 0, false, F("Invalid or missing parameter"), true);
+    return;
+  }
+
+  long val = 0;
+  if (!parseStrictLong(argument, &val)) {
+    sendAck(command, 0, false, F("Parameter must be an integer"), true);
+    return;
+  }
+
+  if (isServo) {
+    if (val < 0 || val > 180) {
+      sendAck("SERVO", val, false, F("Servo angle must be 0 to 180"), false);
+      return;
+    }
+    moveServo((int)val);
+    sendAck("SERVO", val, true, F("Servo angle updated"), false);
+    return;
+  }
+
+  if (isStepper) {
+    if (val < -360 || val > 360) {
+      sendAck("STEPPER", val, false, F("Stepper angle must be -360 to 360"), false);
+      return;
+    }
+    if (stepperBusy) {
+      sendAck("STEPPER", val, false, F("Stepper is currently busy"), false);
+      return;
+    }
+    if (val == 0) {
+      sendAck("STEPPER", 0, true, F("Stepper rotation 0 deg complete"), false);
+      return;
+    }
+    long steps = (long)((double)val * (double)STEPS_PER_REV / 360.0 + (val >= 0 ? 0.5 : -0.5));
+    stepDirection = (steps >= 0) ? 1 : -1;
+    stepperStepsRemaining = labs(steps);
+    lastStepTimeUs = micros();
+    stepperBusy = true;
+    sendAck("STEPPER", val, true, F("Stepper rotation started"), false);
+    return;
+  }
+
+  if (isSpeed) {
+    if (val < 1 || val > 10) {
+      sendAck("SPEED", val, false, F("Speed must be 1 to 10 RPM"), false);
+      return;
+    }
+    setStepperSpeed((int)val);
+    sendAck("SPEED", val, true, F("Stepper speed updated"), false);
+    return;
+  }
+}
+
+void readSerialCommands() {
+  while (Serial.available() > 0) {
+    char c = (char)Serial.read();
+    if (c == '\n' || c == '\r') {
+      if (inputOverflow) {
+        inputLength = 0;
+        inputOverflow = false;
+        sendAck("UNKNOWN", 0, false, F("Command buffer overflow"), true);
+      } else if (inputLength > 0) {
+        inputBuffer[inputLength] = '\0';
+        processCommand(inputBuffer);
+        inputLength = 0;
+      }
+    } else if (inputLength < sizeof(inputBuffer) - 1) {
+      inputBuffer[inputLength++] = c;
+    } else {
+      inputOverflow = true;
+    }
+  }
+}
+
+// ================= SETUP & LOOP =================
+
+void setup() {
+  Serial.begin(SERIAL_BAUD);
+
+  pinMode(RAIN_DIGITAL_PIN, INPUT);
+  pinMode(IR_PIN, INPUT);
+  pinMode(INDUCTIVE_PIN, INPUT);
+
+  for (byte i = 0; i < 4; i++) {
+    pinMode(stepPins[i], OUTPUT);
+  }
+  releaseStepper();
+  setStepperSpeed(stepperSpeed);
+
+  // Attach servo at neutral closed position without sweeping or opening trap door
+  trapServo.write(servoAngle);
+  trapServo.attach(SERVO_PIN);
+  servoAttached = true;
+  servoMoveTime = millis();
+
+  readSensors();
+}
+
+void loop() {
+  updateStepper();
+  updateServoIdle();
+  readSerialCommands();
+
+  unsigned long now = millis();
+  if (now - lastSensorTime >= SENSOR_INTERVAL_MS) {
+    lastSensorTime = now;
+    readSensors();
+  }
+
+  if (now - lastTelemetryTime >= TELEMETRY_INTERVAL_MS) {
+    lastTelemetryTime = now;
+    sendTelemetry();
+  }
+}

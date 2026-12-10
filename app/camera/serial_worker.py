@@ -12,7 +12,9 @@ import serial
 from PIL import Image
 
 from app.config import settings
-from app.database import create_capture_with_detections
+from app.database import create_capture_with_detections, get_runtime_config
+from app.sensors.fusion import evaluate_sensor_fusion
+from app.sensors.serial_service import sensor_service
 from app.vision.inference import vision_service
 
 logger = logging.getLogger(__name__)
@@ -161,37 +163,44 @@ class CameraSerialWorker:
         with Image.open(io.BytesIO(raw_jpeg_bytes)) as img:
             img.load()
 
-            # Chute cropping
-            crop_left, crop_top, crop_right, crop_bottom = settings.CROP_BOX
-            crop_right = min(crop_right, img.width)
-            crop_bottom = min(crop_bottom, img.height)
-            crop_left = max(0, crop_left)
-            crop_top = max(0, crop_top)
+            if settings.CROP_ENABLED:
+                crop_left, crop_top, crop_right, crop_bottom = settings.CROP_BOX
+                crop_right = min(crop_right, img.width)
+                crop_bottom = min(crop_bottom, img.height)
+                crop_left = max(0, crop_left)
+                crop_top = max(0, crop_top)
 
-            if crop_left < crop_right and crop_top < crop_bottom:
-                cropped = img.crop((crop_left, crop_top, crop_right, crop_bottom))
+                if crop_left < crop_right and crop_top < crop_bottom:
+                    cropped = img.crop((crop_left, crop_top, crop_right, crop_bottom))
+                else:
+                    cropped = img
             else:
                 cropped = img
 
-            # Save raw cropped image using capture_id
+            # Save raw image using capture_id
             raw_dest = settings.RAW_IMAGES_DIR / f"{capture_id}.jpg"
             settings.RAW_IMAGES_DIR.mkdir(parents=True, exist_ok=True)
             cropped.save(raw_dest, format="JPEG", quality=95)
+
+        runtime_cfg = get_runtime_config()
 
         # Execute local YOLO inference
         inference_result = vision_service.predict(
             image_path=raw_dest,
             capture_id=capture_id,
-            confidence_threshold=settings.MODEL_CONFIDENCE,
+            confidence_threshold=runtime_cfg.get("model_confidence", settings.MODEL_CONFIDENCE),
+            midpoint_x=runtime_cfg.get("compartment_midpoint_x", settings.COMPARTMENT_MIDPOINT_X),
+            barrier_margin=runtime_cfg.get("compartment_barrier_margin", settings.COMPARTMENT_BARRIER_MARGIN),
         )
 
-        # Handle inference failure: must not be represented as an empty chute result
-        if inference_result.get("status") == "error":
+        # Handle model unavailable or inference failure: must not be represented as an empty chute result
+        if inference_result.get("status") in ("error", "unavailable"):
             err_msg = inference_result.get("error", "Vision inference failed")
-            logger.error(f"Inference failure on capture {capture_id}: {err_msg}")
-            self.last_error = f"Inference error: {err_msg}"
+            logger.error(f"Inference {inference_result.get('status')} on capture {capture_id}: {err_msg}")
+            self.last_error = f"Inference failure: {err_msg}"
             err_summary = {
                 "status": "error",
+                "inference_state": inference_result.get("inference_state", "inference_failed"),
                 "message": f"Inference failure: {err_msg}",
                 "capture_id": capture_id,
                 "inference_duration_ms": inference_result.get("inference_duration_ms", 0.0),
@@ -202,7 +211,15 @@ class CameraSerialWorker:
 
         detections = inference_result.get("detections", [])
         prediction_image_path = inference_result.get("prediction_image_path")
-        model_id = inference_result.get("model_id", "waste_models_yolo")
+        model_id = inference_result.get("model_id", "waste_models_v2_yolo")
+
+        sensor_snapshot = sensor_service.get_latest()
+        fusion = evaluate_sensor_fusion(
+            compartment_result=inference_result,
+            sensor_snapshot=sensor_snapshot,
+            moisture_threshold_raw=runtime_cfg.get("moisture_threshold_raw"),
+        )
+        review_reason_str = ",".join(fusion["review_reasons"]) if fusion["review_reasons"] else None
 
         # Save record in database with identical capture_id and status='pending'
         create_capture_with_detections(
@@ -213,6 +230,13 @@ class CameraSerialWorker:
             source=source,
             detections=detections,
             capture_id=capture_id,
+            left_result=fusion["raw_model_left"],
+            right_result=fusion["raw_model_right"],
+            inference_state=inference_result.get("inference_state", "detected"),
+            review_required=fusion["review_required"],
+            review_reason=review_reason_str,
+            decision_source=fusion["decision_source"],
+            sensor_snapshot=fusion["sensor_observations"],
         )
 
         res_summary = {
@@ -221,6 +245,11 @@ class CameraSerialWorker:
             "captured_at": now_iso,
             "detection_count": len(detections),
             "detections": detections,
+            "left_result": fusion["raw_model_left"],
+            "right_result": fusion["raw_model_right"],
+            "inference_state": inference_result.get("inference_state", "detected"),
+            "review_required": fusion["review_required"],
+            "decision_source": fusion["decision_source"],
             "inference_duration_ms": inference_result.get("inference_duration_ms", 0.0),
         }
 

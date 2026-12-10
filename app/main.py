@@ -14,15 +14,19 @@ from app.config import settings
 from app.sensors.serial_service import sensor_service
 from app.database import (
     approve_capture,
+    correct_capture_compartments,
     correct_detection_class,
     get_capture_by_id,
     get_connection,
     get_database_stats,
     get_public_stats,
+    get_runtime_config,
     init_db,
     list_captures,
     list_public_captures,
     reject_capture,
+    update_runtime_config,
+    update_segregation_status,
 )
 from app.security import (
     check_rate_limit,
@@ -91,14 +95,19 @@ class HealthResponse(BaseModel):
     api_status: str = Field(default="healthy", description="API status")
     database_status: str = Field(..., description="Database connection status")
     camera_status: str = Field(..., description="Camera worker status")
+    arduino_status: str = Field(default="disconnected", description="Arduino Uno sensor controller status")
     model_status: Dict[str, Any] = Field(..., description="YOLO model operational status")
 
 
 class PublicStatsResponse(BaseModel):
     approved_captures: int = Field(..., description="Total count of admin-approved captures")
+    pending_captures: int = Field(default=0, description="Total count of captures pending review")
+    completed_segregation_events: int = Field(default=0, description="Completed physical segregation events")
+    total_waste_items: int = Field(default=0, description="Total approved waste items")
     approved_wet_detections: int = Field(..., description="Total count of approved wet waste items")
     approved_dry_detections: int = Field(..., description="Total count of approved dry waste items")
     approved_metal_detections: int = Field(..., description="Total count of approved metal waste items")
+    waste_distribution: Dict[str, int] = Field(default_factory=lambda: {"dry": 0, "wet": 0, "metal": 0})
 
 
 class PublicDetection(BaseModel):
@@ -110,6 +119,8 @@ class PublicDetection(BaseModel):
     bbox_y: float
     bbox_width: float
     bbox_height: float
+    compartment: Optional[str] = "unknown"
+    compartment_conflict: Optional[int] = 0
 
 
 class PublicCaptureItem(BaseModel):
@@ -119,6 +130,12 @@ class PublicCaptureItem(BaseModel):
     model_id: Optional[str]
     created_at: str
     image_url: str
+    left_result: Optional[str] = "empty"
+    right_result: Optional[str] = "empty"
+    inference_state: Optional[str] = "detected"
+    review_required: Optional[int] = 0
+    decision_source: Optional[str] = "vision_only"
+    segregation_status: Optional[str] = "not_started"
     detections: List[PublicDetection]
 
 
@@ -168,7 +185,8 @@ class CorrectionRequest(BaseModel):
 
 
 class SensorData(BaseModel):
-    rain_analog: Optional[int] = Field(None, description="Raw ADC 12-bit value (0-4095)")
+    rain_analog_raw: Optional[int] = Field(None, description="Native Arduino 10-bit ADC value (0-1023)")
+    rain_analog: Optional[int] = Field(None, description="Scaled 12-bit ADC value (0-4095)")
     rain_digital: Optional[int] = Field(None, description="Digital state (0 or 1)")
     ir_raw: Optional[int] = Field(None, description="Digital state (0 or 1)")
     ir_detected: Optional[bool] = Field(None, description="Interpreted obstacle detected state")
@@ -212,6 +230,26 @@ class StepperSpeedRequest(BaseModel):
     rpm: int = Field(..., ge=1, le=10, description="Rotation speed in RPM (1 to 10)")
 
 
+class CompartmentCorrectionRequest(BaseModel):
+    left_final_class: Optional[str] = Field(None, description="Corrected left compartment class ('wet', 'dry', or 'empty')")
+    right_final_class: Optional[str] = Field(None, description="Corrected right compartment class ('metal', 'dry', or 'empty')")
+    note: Optional[str] = Field(None, description="Audit note for compartment correction")
+
+
+class SegregationStatusRequest(BaseModel):
+    segregation_status: str = Field(..., description="Physical segregation status ('not_started', 'pending', 'completed', 'skipped')")
+    note: Optional[str] = Field(None, description="Audit note for segregation update")
+
+
+class RuntimeConfigUpdateRequest(BaseModel):
+    moisture_threshold_raw: Optional[int] = Field(None, ge=0, le=1023, description="Calibrated Arduino 10-bit ADC threshold (0-1023)")
+    compartment_midpoint_x: Optional[float] = Field(None, ge=0.1, le=0.9, description="Normalized horizontal compartment divider (0.1-0.9)")
+    compartment_barrier_margin: Optional[float] = Field(None, ge=0.0, le=0.2, description="Normalized barrier overlap margin (0.0-0.2)")
+    show_compartment_overlay: Optional[bool] = Field(None, description="Display compartment divider overlay")
+    model_confidence: Optional[float] = Field(None, ge=0.05, le=0.95, description="YOLO confidence threshold")
+    uncertain_confidence_threshold: Optional[float] = Field(None, ge=0.05, le=0.95, description="Uncertainty review threshold")
+
+
 
 # =====================================================================
 # Public Endpoints
@@ -230,13 +268,15 @@ def health_check() -> HealthResponse:
 
     cam_status_dict = camera_worker.get_status()
     model_status_dict = vision_service.get_status()
+    arduino_status_dict = sensor_service.get_status()
 
-    is_healthy = db_status == "connected" and model_status_dict.get("loaded", False)
+    is_healthy = db_status == "connected"
     return HealthResponse(
         status="healthy" if is_healthy else "degraded",
         api_status="healthy",
         database_status=db_status,
         camera_status=cam_status_dict.get("status", "unknown"),
+        arduino_status="connected" if arduino_status_dict.get("connected") else "disconnected",
         model_status=model_status_dict,
     )
 
@@ -249,12 +289,18 @@ def get_public_statistics() -> PublicStatsResponse:
     Pending and rejected predictions are never exposed.
     """
     stats = get_public_stats()
-    return PublicStatsResponse(
-        approved_captures=stats["approved_captures"],
-        approved_wet_detections=stats["approved_wet_detections"],
-        approved_dry_detections=stats["approved_dry_detections"],
-        approved_metal_detections=stats["approved_metal_detections"],
-    )
+    return PublicStatsResponse(**stats)
+
+
+@app.get("/api/public/config", tags=["Public"])
+def get_public_display_config() -> Dict[str, Any]:
+    """Return non-sensitive compartment boundary settings for public UI overlay."""
+    cfg = get_runtime_config()
+    return {
+        "compartment_midpoint_x": cfg.get("compartment_midpoint_x", settings.COMPARTMENT_MIDPOINT_X),
+        "compartment_barrier_margin": cfg.get("compartment_barrier_margin", settings.COMPARTMENT_BARRIER_MARGIN),
+        "show_compartment_overlay": cfg.get("show_compartment_overlay", settings.SHOW_COMPARTMENT_OVERLAY),
+    }
 
 
 @app.get("/api/public/captures", response_model=List[PublicCaptureItem], tags=["Public"])
@@ -485,6 +531,91 @@ def update_detection_classification(
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(exc))
 
 
+@app.patch("/api/admin/captures/{capture_id}/compartments", tags=["Admin"])
+def update_capture_compartments(
+    capture_id: str,
+    payload: CompartmentCorrectionRequest,
+    current_admin: dict = Depends(require_admin),
+) -> Dict[str, Any]:
+    """Independently correct left and/or right compartment final classifications."""
+    try:
+        reviewer = current_admin.get("sub", "admin")
+        updated = correct_capture_compartments(
+            capture_id=capture_id,
+            left_final_class=payload.left_final_class,
+            right_final_class=payload.right_final_class,
+            reviewer=reviewer,
+            note=payload.note,
+        )
+        return updated
+    except KeyError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(exc))
+
+
+@app.patch("/api/admin/captures/{capture_id}/segregation", tags=["Admin"])
+def update_capture_segregation(
+    capture_id: str,
+    payload: SegregationStatusRequest,
+    current_admin: dict = Depends(require_admin),
+) -> Dict[str, Any]:
+    """Update physical segregation status independently from classification."""
+    try:
+        reviewer = current_admin.get("sub", "admin")
+        updated = update_segregation_status(
+            capture_id=capture_id,
+            segregation_status=payload.segregation_status,
+            reviewer=reviewer,
+            note=payload.note,
+        )
+        return updated
+    except KeyError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(exc))
+
+
+@app.get("/api/admin/config", tags=["Admin"])
+def get_admin_runtime_config(
+    current_admin: dict = Depends(require_admin),
+) -> Dict[str, Any]:
+    """Return runtime calibration, boundary, and model configuration."""
+    return {
+        "runtime_config": get_runtime_config(),
+        "model_status": vision_service.get_status(),
+        "camera_status": camera_worker.get_status(),
+        "sensor_status": sensor_service.get_status(),
+    }
+
+
+@app.put("/api/admin/config", tags=["Admin"])
+def put_admin_runtime_config(
+    payload: RuntimeConfigUpdateRequest,
+    current_admin: dict = Depends(require_admin),
+) -> Dict[str, Any]:
+    """Persist runtime sensor calibration and compartment boundary configuration."""
+    updates = payload.model_dump(exclude_unset=True)
+    updated = update_runtime_config(updates)
+    return {"runtime_config": updated}
+
+
+@app.post("/api/admin/model/reload", tags=["Admin"])
+def reload_yolo_model(
+    current_admin: dict = Depends(require_admin),
+) -> Dict[str, Any]:
+    """Attempt to reload the 3-class YOLO model from configured MODEL_PATH."""
+    loaded = vision_service.load(model_path=settings.MODEL_PATH)
+    return {
+        "loaded": loaded,
+        "model_status": vision_service.get_status(),
+    }
+
+
 @app.post("/api/admin/camera/capture", tags=["Admin"])
 def trigger_manual_camera_capture(
     current_admin: dict = Depends(require_admin),
@@ -546,7 +677,7 @@ def set_servo_angle(
     if not sensor_service.is_connected:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="ESP32 DevKit sensor controller is offline or disconnected.",
+            detail="Arduino Uno sensor controller is offline or disconnected.",
         )
     try:
         ack = sensor_service.send_command("SERVO", payload.angle)
@@ -572,7 +703,7 @@ def rotate_stepper(
     if not sensor_service.is_connected:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="ESP32 DevKit sensor controller is offline or disconnected.",
+            detail="Arduino Uno sensor controller is offline or disconnected.",
         )
     try:
         ack = sensor_service.send_command("STEPPER", payload.angle)
@@ -598,7 +729,7 @@ def set_stepper_speed(
     if not sensor_service.is_connected:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="ESP32 DevKit sensor controller is offline or disconnected.",
+            detail="Arduino Uno sensor controller is offline or disconnected.",
         )
     try:
         ack = sensor_service.send_command("SPEED", payload.rpm)

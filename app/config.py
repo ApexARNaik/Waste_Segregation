@@ -45,34 +45,65 @@ class Settings:
         except ValueError:
             self.CAPTURE_INTERVAL_SECONDS = 5
 
-        # Chute cropping coordinates
+        # Chute cropping coordinates (disabled by default until verified for dual-compartment box)
+        self.CROP_ENABLED = os.getenv("CROP_ENABLED", "false").strip().lower() in ("1", "true", "yes")
         try:
-            self.CROP_LEFT = int(os.getenv("CROP_LEFT", "45"))
+            self.CROP_LEFT = int(os.getenv("CROP_LEFT", "0"))
             self.CROP_TOP = int(os.getenv("CROP_TOP", "0"))
-            self.CROP_RIGHT = int(os.getenv("CROP_RIGHT", "610"))
+            self.CROP_RIGHT = int(os.getenv("CROP_RIGHT", "640"))
             self.CROP_BOTTOM = int(os.getenv("CROP_BOTTOM", "480"))
         except ValueError:
-            self.CROP_LEFT, self.CROP_TOP, self.CROP_RIGHT, self.CROP_BOTTOM = 45, 0, 610, 480
+            self.CROP_LEFT, self.CROP_TOP, self.CROP_RIGHT, self.CROP_BOTTOM = 0, 0, 640, 480
 
-        # Local YOLO Vision configuration
-        raw_model_path = os.getenv("MODEL_PATH", "models/waste_models.pt").strip()
+        # Dual-compartment boundary configuration (normalized 0.0-1.0)
+        try:
+            self.COMPARTMENT_MIDPOINT_X = min(0.9, max(0.1, float(os.getenv("COMPARTMENT_MIDPOINT_X", "0.5"))))
+        except ValueError:
+            self.COMPARTMENT_MIDPOINT_X = 0.5
+
+        try:
+            self.COMPARTMENT_BARRIER_MARGIN = min(0.2, max(0.0, float(os.getenv("COMPARTMENT_BARRIER_MARGIN", "0.04"))))
+        except ValueError:
+            self.COMPARTMENT_BARRIER_MARGIN = 0.04
+
+        self.SHOW_COMPARTMENT_OVERLAY = os.getenv("SHOW_COMPARTMENT_OVERLAY", "true").strip().lower() in ("1", "true", "yes")
+
+        # Local YOLO Vision configuration (3-class model: dry, wet, metal)
+        raw_model_path = os.getenv("MODEL_PATH", "models/waste_models_v2.pt").strip()
         self.MODEL_PATH = (BASE_DIR / raw_model_path).resolve() if not Path(raw_model_path).is_absolute() else Path(raw_model_path)
         try:
             self.MODEL_CONFIDENCE = float(os.getenv("MODEL_CONFIDENCE", "0.25"))
         except ValueError:
             self.MODEL_CONFIDENCE = 0.25
 
-        # ESP32 DevKit Sensor & Actuator Controller configuration
+        try:
+            self.UNCERTAIN_CONFIDENCE_THRESHOLD = float(os.getenv("UNCERTAIN_CONFIDENCE_THRESHOLD", "0.45"))
+        except ValueError:
+            self.UNCERTAIN_CONFIDENCE_THRESHOLD = 0.45
+
+        # Arduino Uno R3 Sensor & Actuator Controller configuration
         self.SENSOR_CONTROLLER_PORT = os.getenv("SENSOR_CONTROLLER_PORT", "").strip()
         try:
-            self.SENSOR_CONTROLLER_BAUD = int(os.getenv("SENSOR_CONTROLLER_BAUD", "115200"))
+            self.SENSOR_CONTROLLER_BAUD = int(os.getenv("SENSOR_CONTROLLER_BAUD", "9600"))
         except ValueError:
-            self.SENSOR_CONTROLLER_BAUD = 115200
+            self.SENSOR_CONTROLLER_BAUD = 9600
 
         try:
             self.SENSOR_TELEMETRY_STALE_SECONDS = float(os.getenv("SENSOR_TELEMETRY_STALE_SECONDS", "3.0"))
         except ValueError:
             self.SENSOR_TELEMETRY_STALE_SECONDS = 3.0
+
+        # Sensor Fusion Configuration (uncalibrated moisture threshold by default)
+        raw_moisture_thresh = os.getenv("MOISTURE_THRESHOLD_RAW", "").strip()
+        try:
+            self.MOISTURE_THRESHOLD_RAW: Optional[int] = int(raw_moisture_thresh) if raw_moisture_thresh else None
+        except ValueError:
+            self.MOISTURE_THRESHOLD_RAW = None
+
+        self.IR_ACTIVE_LOW = os.getenv("IR_ACTIVE_LOW", "true").strip().lower() in ("1", "true", "yes")
+        self.INDUCTIVE_ACTIVE_LOW = os.getenv("INDUCTIVE_ACTIVE_LOW", "true").strip().lower() in ("1", "true", "yes")
+        self.WET_COMPARTMENT = os.getenv("WET_COMPARTMENT", "left").strip().lower()
+        self.METAL_COMPARTMENT = os.getenv("METAL_COMPARTMENT", "right").strip().lower()
 
         self.RAW_IMAGES_DIR = self.BASE_DIR / "data" / "images" / "raw"
         self.PREDICTIONS_IMAGES_DIR = self.BASE_DIR / "data" / "images" / "predictions"
