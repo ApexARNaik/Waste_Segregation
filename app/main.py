@@ -48,14 +48,21 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     init_db()
     # 3. Load local YOLO model once on startup
     vision_service.load()
-    # 4. Start camera serial worker background thread
+    # 4. Start camera serial worker background thread (if CAMERA_ENABLED=true)
     camera_worker.start()
-    # 5. Start sensor controller serial service background thread
+    # 5. Wire Arduino IR rising-edge trigger to camera capture and start sensor service
+    if settings.CAMERA_ENABLED:
+        sensor_service.set_ir_trigger_callback(
+            lambda: camera_worker.request_manual_capture(wait_timeout=12.0, source="arduino_ir")
+        )
+    else:
+        sensor_service.set_ir_trigger_callback(None)
     sensor_service.start()
 
     yield
 
     # Shutdown
+    sensor_service.set_ir_trigger_callback(None)
     sensor_service.stop()
     camera_worker.stop()
 

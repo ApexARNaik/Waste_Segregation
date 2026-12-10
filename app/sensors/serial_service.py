@@ -50,6 +50,7 @@ class SensorSerialService:
         port: Optional[str] = None,
         baud: Optional[int] = None,
         stale_seconds: Optional[float] = None,
+        ir_debounce_samples: Optional[int] = None,
     ):
         self.port = port if port is not None else settings.SENSOR_CONTROLLER_PORT
         self.baud = baud if baud is not None else settings.SENSOR_CONTROLLER_BAUD
@@ -57,6 +58,11 @@ class SensorSerialService:
             stale_seconds
             if stale_seconds is not None
             else settings.SENSOR_TELEMETRY_STALE_SECONDS
+        )
+        self.ir_debounce_samples = (
+            max(1, int(ir_debounce_samples))
+            if ir_debounce_samples is not None
+            else settings.IR_TRIGGER_DEBOUNCE_SAMPLES
         )
 
         self._lock = threading.Lock()
@@ -69,6 +75,12 @@ class SensorSerialService:
         self._last_telemetry_monotonic: Optional[float] = None
         self._last_telemetry_iso: Optional[str] = None
         self._last_error: Optional[str] = None
+
+        # Debounced rising-edge IR trigger state (Arduino D3)
+        self._ir_armed: bool = True
+        self._ir_present_count: int = 0
+        self._ir_clear_count: int = 0
+        self._ir_trigger_callback: Optional[Any] = None
 
         # In-memory latest snapshots
         self._sensors: Dict[str, Any] = {
@@ -97,8 +109,20 @@ class SensorSerialService:
             return True
         return (time.monotonic() - self._last_telemetry_monotonic) > self.stale_seconds
 
+    def set_ir_trigger_callback(self, callback: Optional[Any]) -> None:
+        """Register a callback invoked once per debounced rising-edge IR detection."""
+        with self._lock:
+            self._ir_trigger_callback = callback
+
     def start(self) -> None:
-        """Start the background serial worker thread."""
+        """Start the background serial worker thread if enabled."""
+        if not settings.SENSOR_CONTROLLER_ENABLED:
+            with self._lock:
+                self._connected = False
+                self._last_error = "Sensor controller disabled via SENSOR_CONTROLLER_ENABLED=false"
+            logger.info("SensorSerialService disabled (SENSOR_CONTROLLER_ENABLED=false); COM port will not be opened.")
+            return
+
         with self._lock:
             if self._thread and self._thread.is_alive():
                 return
@@ -219,6 +243,33 @@ class SensorSerialService:
             for key in ["servo_angle", "stepper_angle_estimated", "stepper_speed_rpm", "stepper_busy"]:
                 if key in data:
                     self._actuators[key] = data[key]
+
+            callback = self._evaluate_ir_trigger_locked(data.get("ir_detected"))
+
+        if callback is not None:
+            threading.Thread(target=callback, name="ArduinoIRCaptureTrigger", daemon=True).start()
+
+    def _evaluate_ir_trigger_locked(self, ir_detected: Any) -> Optional[Any]:
+        """
+        Debounced rising-edge IR detection.
+        Requires `ir_debounce_samples` consecutive True readings to trigger once,
+        and `ir_debounce_samples` consecutive False readings to rearm.
+        """
+        if not isinstance(ir_detected, bool):
+            return None
+
+        if ir_detected:
+            self._ir_present_count += 1
+            self._ir_clear_count = 0
+            if self._ir_armed and self._ir_present_count >= self.ir_debounce_samples:
+                self._ir_armed = False
+                return self._ir_trigger_callback
+        else:
+            self._ir_clear_count += 1
+            self._ir_present_count = 0
+            if not self._ir_armed and self._ir_clear_count >= self.ir_debounce_samples:
+                self._ir_armed = True
+        return None
 
     def _worker_loop(self) -> None:
         """Main serial loop: streams telemetry and processes queued motor commands."""

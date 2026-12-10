@@ -75,7 +75,13 @@ class CameraSerialWorker:
         self.last_error: Optional[str] = None
 
     def start(self) -> None:
-        """Start the background serial communication worker thread."""
+        """Start the background serial communication worker thread if enabled."""
+        if not settings.CAMERA_ENABLED:
+            self.status = "disabled"
+            self.last_error = "Camera worker disabled via CAMERA_ENABLED=false"
+            logger.info("CameraSerialWorker disabled (CAMERA_ENABLED=false); COM port will not be opened.")
+            return
+
         with self._lock:
             if self._thread and self._thread.is_alive():
                 return
@@ -104,6 +110,7 @@ class CameraSerialWorker:
     def get_status(self) -> Dict[str, Any]:
         """Return camera worker status for dashboards and health endpoints."""
         return {
+            "enabled": settings.CAMERA_ENABLED,
             "status": self.status,
             "port": self.port,
             "baud": self.baud,
@@ -115,11 +122,16 @@ class CameraSerialWorker:
             "last_error": self.last_error,
         }
 
-    def request_manual_capture(self, wait_timeout: float = 10.0) -> Dict[str, Any]:
+    def request_manual_capture(self, wait_timeout: float = 10.0, source: str = "manual") -> Dict[str, Any]:
         """
-        Thread-safe manual capture request to physical ESP32-CAM.
-        Returns a clear error if the camera is disconnected.
+        Thread-safe capture request to physical ESP32-CAM.
+        Returns a clear error if camera is disabled or disconnected.
         """
+        if not settings.CAMERA_ENABLED:
+            return {
+                "status": "error",
+                "message": "Camera subsystem is disabled (CAMERA_ENABLED=false) and disconnected.",
+            }
         if self.status != "connected" or self._serial is None or not self._serial.is_open:
             return {
                 "status": "error",
@@ -131,7 +143,7 @@ class CameraSerialWorker:
 
         self._queue.put({
             "type": "capture",
-            "source": "manual",
+            "source": source,
             "event": completion_event,
             "result_holder": result_holder,
         })
@@ -334,14 +346,11 @@ class CameraSerialWorker:
                 except queue.Empty:
                     pass
 
-                # 2. Check if ESP32 sent an incoming message (e.g., 'TRIGGER' from hardware IR sensor)
+                # 2. Drain any unsolicited serial lines from ESP32-CAM (IR triggering is handled by Arduino Uno D3)
                 if self._serial and self._serial.in_waiting:
                     line = read_line(self._serial, timeout=0.1)
-                    if line == "TRIGGER":
-                        logger.info("Hardware IR TRIGGER received from ESP32-CAM! Executing capture.")
-                        self.status = "capturing"
-                        self._execute_serial_capture(source="ir_sensor")
-                        self.status = "connected"
+                    if line:
+                        logger.debug(f"Ignored unsolicited ESP32-CAM serial line: {line[:60]}")
 
             except Exception as exc:
                 logger.error(f"Error in serial communication: {exc}")

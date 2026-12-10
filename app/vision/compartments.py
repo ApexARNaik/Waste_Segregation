@@ -42,10 +42,8 @@ def assign_compartment(
     left_bound = mid - margin
     right_bound = mid + margin
 
-    # Flag if center is inside barrier margin OR bbox spans across the barrier margin
-    if (left_bound <= x_center_norm <= right_bound) or (
-        x_min_norm < left_bound and x_max_norm > right_bound
-    ):
+    # Flag if ANY part of the bounding box intersects the barrier region [left_bound, right_bound]
+    if x_max_norm >= left_bound and x_min_norm <= right_bound:
         return ("barrier_overlap", True)
 
     if x_center_norm < mid:

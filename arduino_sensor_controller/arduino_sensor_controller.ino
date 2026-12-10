@@ -11,15 +11,21 @@
  *
  * Serial Protocol:
  *   - Baud rate: 9600 (provisional stable rate for Arduino Uno)
- *   - Newline-delimited JSON Lines for telemetry (~500 ms) and command ACKs
+ *   - Non-blocking bounded TX buffer for telemetry (~500 ms) so 9600 baud
+ *     serial output never disrupts stepper motor step timing.
  *
  * Safety:
- *   - No automatic trap door opening or bin platform rotation on startup.
+ *   - Startup servo positioning is configurable and disabled by default
+ *     (do not assume 90 degrees is physically closed).
+ *   - Optional servo detachment is configurable and disabled by default
+ *     (holding torque preserved).
  *   - No automatic sorting based on sensor readings.
- *   - Optional servo detachment is disabled by default (holding torque preserved).
  */
 
+#include <Arduino.h>
 #include <Servo.h>
+#include <avr/pgmspace.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -27,9 +33,14 @@
 
 #define SERIAL_BAUD 9600
 
-// Set to 1 to detach servo after movement (disabled by default to preserve trap door holding torque)
+// Startup servo positioning: disabled by default until physically calibrated.
+// Set SERVO_STARTUP_ATTACH to 1 and adjust SERVO_STARTUP_ANGLE after calibration.
+#define SERVO_STARTUP_ATTACH 0
+#define SERVO_STARTUP_ANGLE  90
+
+// Optional servo detachment after movement (disabled by default to preserve holding torque)
 #define DETACH_SERVO_ON_IDLE 0
-#define SERVO_SETTLE_MS 600
+#define SERVO_SETTLE_MS      600
 
 // ================= PIN DEFINITIONS =================
 
@@ -48,7 +59,7 @@
 // ================= SERVO =================
 
 Servo trapServo;
-int servoAngle = 90;
+int servoAngle = SERVO_STARTUP_ANGLE;
 bool servoAttached = false;
 unsigned long servoMoveTime = 0;
 
@@ -89,6 +100,13 @@ unsigned long lastTelemetryTime = 0;
 
 const unsigned long SENSOR_INTERVAL_MS = 150;
 const unsigned long TELEMETRY_INTERVAL_MS = 500;
+
+// ================= NON-BLOCKING TELEMETRY TX BUFFER =================
+
+char txBuffer[256];
+int txLen = 0;
+int txPos = 0;
+bool txSending = false;
 
 // ================= SERIAL INPUT BUFFER =================
 
@@ -162,41 +180,70 @@ void readSensors() {
   metalDetected = (inductiveRaw == LOW);
 }
 
-// ================= TELEMETRY (JSON LINES) =================
+// ================= BOUNDED NON-BLOCKING TELEMETRY =================
 
-void sendTelemetry() {
+void queueTelemetry() {
+  if (txSending) return;
+
   long scaledRain12Bit = ((long)rainAnalogRaw * 4095L) / 1023L;
   long estimatedAngle = (long)(completedSteps * 360.0 / STEPS_PER_REV);
 
-  Serial.print(F("{\"type\":\"telemetry\""));
-  Serial.print(F(",\"uptime_ms\":"));
-  Serial.print(millis());
-  Serial.print(F(",\"rain_analog_raw\":"));
-  Serial.print(rainAnalogRaw);
-  Serial.print(F(",\"rain_analog\":"));
-  Serial.print(scaledRain12Bit);
-  Serial.print(F(",\"rain_digital\":"));
-  Serial.print(rainDigital);
-  Serial.print(F(",\"ir_raw\":"));
-  Serial.print(irRaw);
-  Serial.print(F(",\"ir_detected\":"));
-  Serial.print(irDetected ? F("true") : F("false"));
-  Serial.print(F(",\"inductive_raw\":"));
-  Serial.print(inductiveRaw);
-  Serial.print(F(",\"metal_detected\":"));
-  Serial.print(metalDetected ? F("true") : F("false"));
-  Serial.print(F(",\"servo_angle\":"));
-  Serial.print(servoAngle);
-  Serial.print(F(",\"stepper_angle_estimated\":"));
-  Serial.print(estimatedAngle);
-  Serial.print(F(",\"stepper_speed_rpm\":"));
-  Serial.print(stepperSpeed);
-  Serial.print(F(",\"stepper_busy\":"));
-  Serial.print(stepperBusy ? F("true") : F("false"));
-  Serial.println(F("}"));
+  int written = snprintf_P(
+    txBuffer,
+    sizeof(txBuffer),
+    PSTR("{\"type\":\"telemetry\",\"uptime_ms\":%lu,\"rain_analog_raw\":%d,\"rain_analog\":%ld,"
+         "\"rain_digital\":%d,\"ir_raw\":%d,\"ir_detected\":%s,\"inductive_raw\":%d,"
+         "\"metal_detected\":%s,\"servo_angle\":%d,\"stepper_angle_estimated\":%ld,"
+         "\"stepper_speed_rpm\":%d,\"stepper_busy\":%s}\n"),
+    millis(),
+    rainAnalogRaw,
+    scaledRain12Bit,
+    rainDigital,
+    irRaw,
+    irDetected ? "true" : "false",
+    inductiveRaw,
+    metalDetected ? "true" : "false",
+    servoAngle,
+    estimatedAngle,
+    stepperSpeed,
+    stepperBusy ? "true" : "false"
+  );
+
+  if (written > 0 && written < (int)sizeof(txBuffer)) {
+    txLen = written;
+    txPos = 0;
+    txSending = true;
+  }
+}
+
+void flushTelemetryTx() {
+  if (!txSending) return;
+
+  int avail = Serial.availableForWrite();
+  if (avail <= 0) return;
+
+  int remaining = txLen - txPos;
+  int chunk = remaining < avail ? remaining : avail;
+  if (chunk > 16) chunk = 16;  // Bounded per-loop write
+
+  Serial.write((const uint8_t*)(txBuffer + txPos), (size_t)chunk);
+  txPos += chunk;
+
+  if (txPos >= txLen) {
+    txSending = false;
+    txPos = 0;
+    txLen = 0;
+  }
 }
 
 // ================= ACKNOWLEDGEMENT (JSON LINES) =================
+
+void finishPendingTelemetryBeforeAck() {
+  while (txSending) {
+    updateStepper();
+    flushTelemetryTx();
+  }
+}
 
 void sendAck(
   const char* command,
@@ -205,6 +252,8 @@ void sendAck(
   const __FlashStringHelper* message,
   bool nullValue = false
 ) {
+  finishPendingTelemetryBeforeAck();
+
   Serial.print(F("{\"type\":\"ack\",\"command\":\""));
   Serial.print(command);
   Serial.print(F("\",\"value\":"));
@@ -288,7 +337,7 @@ void processCommand(char* line) {
     }
     long steps = (long)((double)val * (double)STEPS_PER_REV / 360.0 + (val >= 0 ? 0.5 : -0.5));
     stepDirection = (steps >= 0) ? 1 : -1;
-    stepperStepsRemaining = labs(steps);
+    stepsRemaining = labs(steps);
     lastStepTimeUs = micros();
     stepperBusy = true;
     sendAck("STEPPER", val, true, F("Stepper rotation started"), false);
@@ -342,11 +391,12 @@ void setup() {
   releaseStepper();
   setStepperSpeed(stepperSpeed);
 
-  // Attach servo at neutral closed position without sweeping or opening trap door
-  trapServo.write(servoAngle);
+#if SERVO_STARTUP_ATTACH
+  trapServo.write(SERVO_STARTUP_ANGLE);
   trapServo.attach(SERVO_PIN);
   servoAttached = true;
   servoMoveTime = millis();
+#endif
 
   readSensors();
 }
@@ -355,6 +405,7 @@ void loop() {
   updateStepper();
   updateServoIdle();
   readSerialCommands();
+  flushTelemetryTx();
 
   unsigned long now = millis();
   if (now - lastSensorTime >= SENSOR_INTERVAL_MS) {
@@ -364,6 +415,6 @@ void loop() {
 
   if (now - lastTelemetryTime >= TELEMETRY_INTERVAL_MS) {
     lastTelemetryTime = now;
-    sendTelemetry();
+    queueTelemetry();
   }
 }

@@ -21,8 +21,12 @@ Firmware location:
 
 ---
 
-## 2. Dual-Compartment & Model Rules
+## 2. Hardware-Disabled Mode & Dual-Compartment Rules
 
+- **Hardware-Disabled Mode (Safe During Dataset Collection):**
+  Set `CAMERA_ENABLED=false` and `SENSOR_CONTROLLER_ENABLED=false` in `.env`. The backend will not open any COM ports or start serial worker threads, while all dashboard routes (`/`, `/admin`, `/presentation`) remain fully operational.
+- **IR Camera Triggering:**
+  When both `CAMERA_ENABLED=true` and `SENSOR_CONTROLLER_ENABLED=true`, the backend triggers a single ESP32-CAM capture on debounced rising-edge detection of Arduino `D3` IR telemetry and requires the IR sensor to clear before rearming.
 - **Left Compartment**: `wet`, `dry`, or `empty`
 - **Right Compartment**: `metal`, `dry`, or `empty`
 - **3-Class YOLO Model**: Place compatible `.pt` weights (exposing `dry`, `wet`, `metal` via `model.names`) at `models/waste_models_v2.pt` (or set `MODEL_PATH` in `.env`).

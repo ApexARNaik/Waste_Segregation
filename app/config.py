@@ -31,6 +31,7 @@ class Settings:
         except ValueError:
             self.SESSION_TTL_SECONDS = 28800
 
+        self.CAMERA_ENABLED = os.getenv("CAMERA_ENABLED", "true").strip().lower() in ("1", "true", "yes")
         self.CAMERA_PORT = os.getenv("CAMERA_PORT", "COM9").strip()
         try:
             self.CAMERA_BAUD = int(os.getenv("CAMERA_BAUD", "921600"))
@@ -82,6 +83,7 @@ class Settings:
             self.UNCERTAIN_CONFIDENCE_THRESHOLD = 0.45
 
         # Arduino Uno R3 Sensor & Actuator Controller configuration
+        self.SENSOR_CONTROLLER_ENABLED = os.getenv("SENSOR_CONTROLLER_ENABLED", "true").strip().lower() in ("1", "true", "yes")
         self.SENSOR_CONTROLLER_PORT = os.getenv("SENSOR_CONTROLLER_PORT", "").strip()
         try:
             self.SENSOR_CONTROLLER_BAUD = int(os.getenv("SENSOR_CONTROLLER_BAUD", "9600"))
@@ -101,6 +103,10 @@ class Settings:
             self.MOISTURE_THRESHOLD_RAW = None
 
         self.IR_ACTIVE_LOW = os.getenv("IR_ACTIVE_LOW", "true").strip().lower() in ("1", "true", "yes")
+        try:
+            self.IR_TRIGGER_DEBOUNCE_SAMPLES = max(1, int(os.getenv("IR_TRIGGER_DEBOUNCE_SAMPLES", "2")))
+        except ValueError:
+            self.IR_TRIGGER_DEBOUNCE_SAMPLES = 2
         self.INDUCTIVE_ACTIVE_LOW = os.getenv("INDUCTIVE_ACTIVE_LOW", "true").strip().lower() in ("1", "true", "yes")
         self.WET_COMPARTMENT = os.getenv("WET_COMPARTMENT", "left").strip().lower()
         self.METAL_COMPARTMENT = os.getenv("METAL_COMPARTMENT", "right").strip().lower()

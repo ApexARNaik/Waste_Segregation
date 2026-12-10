@@ -62,25 +62,51 @@ export const PRESENTATION_SENSOR_STATUS = {
   last_error: null,
 };
 
-// Representative SVG illustration of a dual-compartment box with YOLO detections
-const DEMO_DUAL_BOX_SVG = encodeURIComponent(`
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 400" width="640" height="400">
-  <rect width="640" height="400" fill="#e2e8f0" />
-  <rect x="20" y="20" width="290" height="360" rx="8" fill="#f8fafc" stroke="#cbd5e1" stroke-width="2" />
-  <rect x="330" y="20" width="290" height="360" rx="8" fill="#f8fafc" stroke="#cbd5e1" stroke-width="2" />
-  <rect x="310" y="16" width="20" height="368" rx="4" fill="#334155" />
-  <text x="165" y="46" font-family="sans-serif" font-size="13" font-weight="700" fill="#475569" text-anchor="middle">LEFT COMPARTMENT (WET / DRY)</text>
-  <text x="475" y="46" font-family="sans-serif" font-size="13" font-weight="700" fill="#475569" text-anchor="middle">RIGHT COMPARTMENT (METAL / DRY)</text>
-  <!-- Wet organic item on left -->
-  <ellipse cx="165" cy="215" rx="68" ry="52" fill="#84cc16" opacity="0.35" stroke="#4d7c0f" stroke-width="2" />
-  <circle cx="150" cy="205" r="24" fill="#65a30d" opacity="0.55" />
-  <circle cx="192" cy="225" r="18" fill="#4d7c0f" opacity="0.55" />
-  <!-- Metal can on right -->
-  <rect x="425" y="155" width="95" height="125" rx="14" fill="#94a3b8" opacity="0.55" stroke="#475569" stroke-width="2" />
-  <ellipse cx="472" cy="155" rx="47" ry="12" fill="#cbd5e1" stroke="#475569" stroke-width="2" />
-  <line x1="435" y1="205" x2="510" y2="205" stroke="#475569" stroke-width="2" stroke-dasharray="4 4" />
-</svg>
-`);
+function renderItemSvg(kind, cx, cy) {
+  if (kind === 'wet') {
+    return `
+      <ellipse cx="${cx}" cy="${cy}" rx="64" ry="48" fill="#84cc16" opacity="0.35" stroke="#16a34a" stroke-width="2" />
+      <circle cx="${cx - 14}" cy="${cy - 8}" r="22" fill="#65a30d" opacity="0.55" />
+      <circle cx="${cx + 22}" cy="${cy + 10}" r="16" fill="#4d7c0f" opacity="0.55" />
+      <text x="${cx}" y="${cy + 68}" font-family="sans-serif" font-size="12" font-weight="700" fill="#15803d" text-anchor="middle">WET</text>
+    `;
+  }
+  if (kind === 'dry') {
+    return `
+      <rect x="${cx - 56}" y="${cy - 44}" width="112" height="88" rx="8" fill="#fbbf24" opacity="0.35" stroke="#d97706" stroke-width="2" />
+      <line x1="${cx - 42}" y1="${cy - 18}" x2="${cx + 42}" y2="${cy - 18}" stroke="#b45309" stroke-width="2" />
+      <line x1="${cx - 42}" y1="${cy + 8}" x2="${cx + 28}" y2="${cy + 8}" stroke="#b45309" stroke-width="2" />
+      <text x="${cx}" y="${cy + 68}" font-family="sans-serif" font-size="12" font-weight="700" fill="#b45309" text-anchor="middle">DRY</text>
+    `;
+  }
+  if (kind === 'metal') {
+    return `
+      <rect x="${cx - 46}" y="${cy - 58}" width="92" height="116" rx="14" fill="#94a3b8" opacity="0.55" stroke="#475569" stroke-width="2" />
+      <ellipse cx="${cx}" cy="${cy - 58}" rx="46" ry="11" fill="#cbd5e1" stroke="#475569" stroke-width="2" />
+      <line x1="${cx - 36}" y1="${cy - 8}" x2="${cx + 36}" y2="${cy - 8}" stroke="#475569" stroke-width="2" stroke-dasharray="4 4" />
+      <text x="${cx}" y="${cy + 78}" font-family="sans-serif" font-size="12" font-weight="700" fill="#334155" text-anchor="middle">METAL</text>
+    `;
+  }
+  return `
+    <text x="${cx}" y="${cy + 4}" font-family="sans-serif" font-size="13" font-weight="600" fill="#94a3b8" text-anchor="middle">EMPTY COMPARTMENT</text>
+  `;
+}
+
+function buildDualBoxSvg(leftKind, rightKind) {
+  const svg = `
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 400" width="640" height="400">
+      <rect width="640" height="400" fill="#e2e8f0" />
+      <rect x="20" y="20" width="290" height="360" rx="8" fill="#f8fafc" stroke="#cbd5e1" stroke-width="2" />
+      <rect x="330" y="20" width="290" height="360" rx="8" fill="#f8fafc" stroke="#cbd5e1" stroke-width="2" />
+      <rect x="310" y="16" width="20" height="368" rx="4" fill="#334155" />
+      <text x="165" y="46" font-family="sans-serif" font-size="13" font-weight="700" fill="#475569" text-anchor="middle">LEFT COMPARTMENT (WET / DRY)</text>
+      <text x="475" y="46" font-family="sans-serif" font-size="13" font-weight="700" fill="#475569" text-anchor="middle">RIGHT COMPARTMENT (METAL / DRY)</text>
+      ${renderItemSvg(leftKind, 165, 215)}
+      ${renderItemSvg(rightKind, 475, 215)}
+    </svg>
+  `;
+  return `data:image/svg+xml;utf8,${encodeURIComponent(svg)}`;
+}
 
 export const PRESENTATION_CAPTURES = [
   {
@@ -94,34 +120,12 @@ export const PRESENTATION_CAPTURES = [
     review_required: 0,
     decision_source: 'vision_and_sensors_agree',
     segregation_status: 'completed',
-    image_url: `data:image/svg+xml;utf8,${DEMO_DUAL_BOX_SVG}`,
+    image_url: buildDualBoxSvg('wet', 'metal'),
     image_width: 640,
     image_height: 400,
     detections: [
-      {
-        id: 'demo-det-1',
-        item_index: 0,
-        final_class: 'wet',
-        ai_confidence: 0.94,
-        bbox_x: 88,
-        bbox_y: 152,
-        bbox_width: 154,
-        bbox_height: 126,
-        compartment: 'left',
-        compartment_conflict: 0,
-      },
-      {
-        id: 'demo-det-2',
-        item_index: 1,
-        final_class: 'metal',
-        ai_confidence: 0.96,
-        bbox_x: 416,
-        bbox_y: 138,
-        bbox_width: 114,
-        bbox_height: 152,
-        compartment: 'right',
-        compartment_conflict: 0,
-      },
+      { id: 'demo-det-1', item_index: 0, final_class: 'wet', ai_confidence: 0.94, bbox_x: 88, bbox_y: 152, bbox_width: 154, bbox_height: 126, compartment: 'left', compartment_conflict: 0 },
+      { id: 'demo-det-2', item_index: 1, final_class: 'metal', ai_confidence: 0.96, bbox_x: 416, bbox_y: 138, bbox_width: 114, bbox_height: 152, compartment: 'right', compartment_conflict: 0 },
     ],
   },
   {
@@ -135,7 +139,7 @@ export const PRESENTATION_CAPTURES = [
     review_required: 0,
     decision_source: 'vision_and_sensors_agree',
     segregation_status: 'completed',
-    image_url: `data:image/svg+xml;utf8,${DEMO_DUAL_BOX_SVG}`,
+    image_url: buildDualBoxSvg('dry', 'metal'),
     detections: [
       { id: 'demo-det-3', item_index: 0, final_class: 'dry', ai_confidence: 0.91, bbox_x: 90, bbox_y: 150, bbox_width: 130, bbox_height: 110, compartment: 'left', compartment_conflict: 0 },
       { id: 'demo-det-4', item_index: 1, final_class: 'metal', ai_confidence: 0.93, bbox_x: 420, bbox_y: 145, bbox_width: 100, bbox_height: 140, compartment: 'right', compartment_conflict: 0 },
@@ -152,7 +156,7 @@ export const PRESENTATION_CAPTURES = [
     review_required: 0,
     decision_source: 'vision_and_sensors_agree',
     segregation_status: 'completed',
-    image_url: `data:image/svg+xml;utf8,${DEMO_DUAL_BOX_SVG}`,
+    image_url: buildDualBoxSvg('wet', 'dry'),
     detections: [
       { id: 'demo-det-5', item_index: 0, final_class: 'wet', ai_confidence: 0.89, bbox_x: 100, bbox_y: 160, bbox_width: 120, bbox_height: 110, compartment: 'left', compartment_conflict: 0 },
       { id: 'demo-det-6', item_index: 1, final_class: 'dry', ai_confidence: 0.88, bbox_x: 430, bbox_y: 165, bbox_width: 110, bbox_height: 105, compartment: 'right', compartment_conflict: 0 },
@@ -169,7 +173,7 @@ export const PRESENTATION_CAPTURES = [
     review_required: 0,
     decision_source: 'vision_only',
     segregation_status: 'completed',
-    image_url: `data:image/svg+xml;utf8,${DEMO_DUAL_BOX_SVG}`,
+    image_url: buildDualBoxSvg('dry', 'empty'),
     detections: [
       { id: 'demo-det-7', item_index: 0, final_class: 'dry', ai_confidence: 0.92, bbox_x: 110, bbox_y: 170, bbox_width: 115, bbox_height: 100, compartment: 'left', compartment_conflict: 0 },
     ],
@@ -185,7 +189,7 @@ export const PRESENTATION_CAPTURES = [
     review_required: 0,
     decision_source: 'vision_and_sensors_agree',
     segregation_status: 'pending',
-    image_url: `data:image/svg+xml;utf8,${DEMO_DUAL_BOX_SVG}`,
+    image_url: buildDualBoxSvg('empty', 'metal'),
     detections: [
       { id: 'demo-det-8', item_index: 0, final_class: 'metal', ai_confidence: 0.95, bbox_x: 425, bbox_y: 150, bbox_width: 105, bbox_height: 130, compartment: 'right', compartment_conflict: 0 },
     ],

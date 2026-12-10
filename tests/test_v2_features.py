@@ -83,15 +83,31 @@ def test_prohibited_side_detection_flagged_not_relabelled():
 
 
 def test_barrier_overlap_detection():
-    # Object centered at x=320 (midpoint 0.5 of 640) overlaps barrier
-    detections = [
+    # 1. Object centered at x=320 (midpoint 0.5 of 640) overlaps barrier
+    detections_center = [
         {"ai_class": "dry", "ai_confidence": 0.91, "bbox_x": 260.0, "bbox_y": 100.0, "bbox_width": 120.0, "bbox_height": 100.0},
     ]
-    res = evaluate_compartments(detections, image_width=640, midpoint_x=0.5, barrier_margin=0.04)
-    assert res["detections"][0]["compartment"] == "barrier_overlap"
-    assert res["detections"][0]["compartment_conflict"] is True
-    assert res["review_required"] is True
-    assert "barrier_overlap" in res["review_reasons"]
+    res_center = evaluate_compartments(detections_center, image_width=640, midpoint_x=0.5, barrier_margin=0.04)
+    assert res_center["detections"][0]["compartment"] == "barrier_overlap"
+    assert res_center["detections"][0]["compartment_conflict"] is True
+    assert res_center["review_required"] is True
+    assert "barrier_overlap" in res_center["review_reasons"]
+
+    # 2. Partial overlap from left side: center is on left (< 0.46), but right edge (305/640 = 0.476) intersects [0.46, 0.54]
+    detections_left_edge = [
+        {"ai_class": "wet", "ai_confidence": 0.90, "bbox_x": 165.0, "bbox_y": 100.0, "bbox_width": 140.0, "bbox_height": 100.0},
+    ]
+    res_left = evaluate_compartments(detections_left_edge, image_width=640, midpoint_x=0.5, barrier_margin=0.04)
+    assert res_left["detections"][0]["compartment"] == "barrier_overlap"
+    assert res_left["review_required"] is True
+
+    # 3. Partial overlap from right side: center is on right (> 0.54), but left edge (335/640 = 0.523) intersects [0.46, 0.54]
+    detections_right_edge = [
+        {"ai_class": "metal", "ai_confidence": 0.92, "bbox_x": 335.0, "bbox_y": 100.0, "bbox_width": 140.0, "bbox_height": 100.0},
+    ]
+    res_right = evaluate_compartments(detections_right_edge, image_width=640, midpoint_x=0.5, barrier_margin=0.04)
+    assert res_right["detections"][0]["compartment"] == "barrier_overlap"
+    assert res_right["review_required"] is True
 
 
 def test_multiple_conflicting_classes_in_one_compartment():
@@ -309,3 +325,60 @@ def test_presentation_data_isolated_from_production():
     # Ensure presentationData.js never imports or invokes fetch/serial/actuator APIs
     assert "fetch(" not in content
     assert "/api/admin/actuators" not in content
+
+
+def test_arduino_ir_debounced_rising_edge_trigger():
+    import threading
+    trigger_events = []
+    done = threading.Event()
+
+    def on_trigger():
+        trigger_events.append(1)
+        done.set()
+
+    service = SensorSerialService(port=None, baud=9600, ir_debounce_samples=2)
+    service.set_ir_trigger_callback(on_trigger)
+
+    # Single noisy True followed by False should NOT trigger
+    service._update_telemetry_snapshot({"type": "telemetry", "ir_detected": True})
+    service._update_telemetry_snapshot({"type": "telemetry", "ir_detected": False})
+    assert len(trigger_events) == 0
+
+    # Two consecutive True frames -> triggers ONCE
+    service._update_telemetry_snapshot({"type": "telemetry", "ir_detected": True})
+    service._update_telemetry_snapshot({"type": "telemetry", "ir_detected": True})
+    assert done.wait(timeout=1.0)
+    assert len(trigger_events) == 1
+
+    # Staying True must NOT trigger duplicate captures
+    service._update_telemetry_snapshot({"type": "telemetry", "ir_detected": True})
+    service._update_telemetry_snapshot({"type": "telemetry", "ir_detected": True})
+    assert len(trigger_events) == 1
+
+    # Single False does not rearm yet; two consecutive False frames rearm
+    service._update_telemetry_snapshot({"type": "telemetry", "ir_detected": False})
+    service._update_telemetry_snapshot({"type": "telemetry", "ir_detected": False})
+
+    # Next object placement triggers again
+    done.clear()
+    service._update_telemetry_snapshot({"type": "telemetry", "ir_detected": True})
+    service._update_telemetry_snapshot({"type": "telemetry", "ir_detected": True})
+    assert done.wait(timeout=1.0)
+    assert len(trigger_events) == 2
+
+
+def test_hardware_disabled_mode_skips_serial_workers():
+    from app.camera.serial_worker import CameraSerialWorker
+
+    cam = CameraSerialWorker()
+    sen = SensorSerialService(port="COM99", baud=9600)
+
+    with patch.object(settings, "CAMERA_ENABLED", False), \
+         patch.object(settings, "SENSOR_CONTROLLER_ENABLED", False), \
+         patch("serial.Serial") as mock_serial:
+        cam.start()
+        sen.start()
+        assert cam.status == "disabled"
+        assert cam._thread is None
+        assert sen._thread is None
+        mock_serial.assert_not_called()
