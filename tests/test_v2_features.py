@@ -382,3 +382,55 @@ def test_hardware_disabled_mode_skips_serial_workers():
         assert cam._thread is None
         assert sen._thread is None
         mock_serial.assert_not_called()
+
+
+def test_admin_protected_image_serving_and_public_privacy(tmp_path, auth_headers):
+    from PIL import Image
+    db_file = tmp_path / "img_auth_test.db"
+    init_db(db_path=db_file)
+    raw_dir = tmp_path / "raw"
+    pred_dir = tmp_path / "preds"
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    pred_dir.mkdir(parents=True, exist_ok=True)
+
+    raw_file = raw_dir / "cap-img-1.jpg"
+    pred_file = pred_dir / "cap-img-1.jpg"
+    Image.new("RGB", (100, 80), color=(10, 120, 40)).save(raw_file, format="JPEG")
+    Image.new("RGB", (100, 80), color=(20, 140, 60)).save(pred_file, format="JPEG")
+
+    with patch.object(settings, "DB_PATH", db_file), \
+         patch.object(settings, "RAW_IMAGES_DIR", raw_dir), \
+         patch.object(settings, "PREDICTIONS_IMAGES_DIR", pred_dir):
+        cid = create_capture_with_detections(
+            capture_id="cap-img-1",
+            image_path=str(raw_file),
+            prediction_image_path=str(pred_file),
+            model_id="v2",
+            db_path=db_file,
+        )
+
+        client = TestClient(app)
+
+        # 1. Admin capture list exposes protected URLs without tokens in query params
+        list_resp = client.get("/api/admin/captures", headers=auth_headers)
+        assert list_resp.status_code == 200
+        item = list_resp.json()[0]
+        assert item["raw_image_url"] == f"/api/admin/images/{cid}/raw"
+        assert item["prediction_image_url"] == f"/api/admin/images/{cid}/prediction"
+        assert "token=" not in item["raw_image_url"]
+
+        # 2. Protected admin image endpoints reject unauthenticated requests
+        assert client.get(f"/api/admin/images/{cid}/raw").status_code == 401
+        assert client.get(f"/api/admin/images/{cid}/prediction").status_code == 401
+
+        # 3. Protected admin image endpoints serve JPEG bytes with Bearer token
+        raw_resp = client.get(f"/api/admin/images/{cid}/raw", headers=auth_headers)
+        pred_resp = client.get(f"/api/admin/images/{cid}/prediction", headers=auth_headers)
+        assert raw_resp.status_code == 200
+        assert pred_resp.status_code == 200
+        assert raw_resp.headers["content-type"].startswith("image/jpeg")
+
+        # 4. Pending image is blocked on public endpoint until approved
+        assert client.get(f"/api/public/images/{cid}").status_code == 404
+        approve_capture(cid, db_path=db_file)
+        assert client.get(f"/api/public/images/{cid}").status_code == 200

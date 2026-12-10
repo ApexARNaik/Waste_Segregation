@@ -24,6 +24,7 @@ import {
   Presentation,
   Lock,
 } from 'lucide-react';
+import AuthenticatedImage from './AuthenticatedImage';
 import {
   PRESENTATION_CAPTURES,
   PRESENTATION_HEALTH,
@@ -633,7 +634,7 @@ function SensorActuatorSection({ sensorData, sensorStatus }) {
   );
 }
 
-function RecentActivityTable({ captures, onViewImage }) {
+function RecentActivityTable({ captures, onViewImage, subtitle = 'Approved classifications only' }) {
   return (
     <div className="card">
       <div className="card-header">
@@ -642,7 +643,7 @@ function RecentActivityTable({ captures, onViewImage }) {
           Recent Segregation Activity
         </span>
         <span style={{ fontSize: '0.78rem', color: 'var(--text-muted)' }}>
-          Approved classifications only
+          {subtitle}
         </span>
       </div>
       <div className="table-wrap">
@@ -661,38 +662,42 @@ function RecentActivityTable({ captures, onViewImage }) {
             {(!captures || captures.length === 0) ? (
               <tr>
                 <td colSpan={6} style={{ textAlign: 'center', padding: '2rem', color: 'var(--text-muted)' }}>
-                  No approved activity records yet.
+                  No activity records yet.
                 </td>
               </tr>
             ) : (
-              captures.map((cap) => (
-                <tr key={cap.id}>
-                  <td style={{ fontFamily: 'var(--font-mono)', fontSize: '0.8rem' }}>
-                    {new Date(cap.captured_at).toLocaleString()}
-                  </td>
-                  <td>
-                    <WasteBadge value={cap.left_result || 'empty'} />
-                  </td>
-                  <td>
-                    <WasteBadge value={cap.right_result || 'empty'} />
-                  </td>
-                  <td>
-                    <span className="status-pill online">{(cap.status || 'approved').toUpperCase()}</span>
-                  </td>
-                  <td>
-                    <SegregationBadge status={cap.segregation_status} />
-                  </td>
-                  <td>
-                    <button
-                      className="btn btn-secondary"
-                      style={{ padding: '0.25rem 0.6rem', fontSize: '0.75rem' }}
-                      onClick={() => onViewImage(cap.image_url)}
-                    >
-                      <Eye size={13} /> View
-                    </button>
-                  </td>
-                </tr>
-              ))
+              captures.map((cap) => {
+                const statusVal = (cap.status || 'approved').toLowerCase();
+                const statusClass = statusVal === 'approved' ? 'online' : statusVal === 'rejected' ? 'offline' : 'pending';
+                return (
+                  <tr key={cap.id}>
+                    <td style={{ fontFamily: 'var(--font-mono)', fontSize: '0.8rem' }}>
+                      {new Date(cap.captured_at).toLocaleString()}
+                    </td>
+                    <td>
+                      <WasteBadge value={cap.left_final_class || cap.left_result || 'empty'} />
+                    </td>
+                    <td>
+                      <WasteBadge value={cap.right_final_class || cap.right_result || 'empty'} />
+                    </td>
+                    <td>
+                      <span className={`status-pill ${statusClass}`}>{statusVal.toUpperCase()}</span>
+                    </td>
+                    <td>
+                      <SegregationBadge status={cap.segregation_status} />
+                    </td>
+                    <td>
+                      <button
+                        className="btn btn-secondary"
+                        style={{ padding: '0.25rem 0.6rem', fontSize: '0.75rem' }}
+                        onClick={() => onViewImage(cap.image_url || cap)}
+                      >
+                        <Eye size={13} /> View
+                      </button>
+                    </td>
+                  </tr>
+                );
+              })
             )}
           </tbody>
         </table>
@@ -1119,6 +1124,7 @@ function AdminDashboard({ navigate }) {
 
   const [actionMessage, setActionMessage] = useState(null);
   const [reviewNotes, setReviewNotes] = useState({});
+  const [previewModes, setPreviewModes] = useState({}); // { [captureId]: 'prediction' | 'raw' }
   const [selectedImage, setSelectedImage] = useState(null);
   const [isCapturing, setIsCapturing] = useState(false);
 
@@ -1150,10 +1156,10 @@ function AdminDashboard({ navigate }) {
     }
   };
 
-  const handleLogout = () => {
+  const handleLogout = useCallback(() => {
     sessionStorage.removeItem('waste_admin_token');
     setToken('');
-  };
+  }, []);
 
   const fetchAdminData = useCallback(async () => {
     if (!token) return;
@@ -1211,7 +1217,10 @@ function AdminDashboard({ navigate }) {
       });
       const data = await res.json();
       if (res.ok) {
-        setActionMessage({ type: 'success', text: `Capture executed. Found ${data.detection_count} items.` });
+        setActionMessage({
+          type: 'success',
+          text: `Capture executed (${data.inference_state || 'ok'}): ${data.detection_count} item(s) — Left: ${(data.left_result || 'empty').toUpperCase()}, Right: ${(data.right_result || 'empty').toUpperCase()}.`,
+        });
         fetchAdminData();
       } else {
         setActionMessage({ type: 'error', text: data.detail || 'Camera capture failed' });
@@ -1544,8 +1553,58 @@ function AdminDashboard({ navigate }) {
 
                   <div className="card-body">
                     <div className="dashboard-split" style={{ marginBottom: 0 }}>
-                      <div className="camera-frame-wrapper" onClick={() => setSelectedImage(cap.prediction_image_url)} style={{ cursor: 'pointer' }}>
-                        <img src={cap.prediction_image_url} alt="YOLO prediction" />
+                      <div>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.5rem', gap: '0.5rem' }}>
+                          <span style={{ fontSize: '0.75rem', fontWeight: 600, color: 'var(--text-secondary)' }}>
+                            {(previewModes[cap.id] || 'prediction') === 'prediction' ? 'ANNOTATED PREDICTION' : 'RAW CAMERA CAPTURE'}
+                          </span>
+                          <div style={{ display: 'flex', gap: '0.35rem' }}>
+                            <button
+                              type="button"
+                              className={`preset-btn`}
+                              style={{
+                                borderColor: (previewModes[cap.id] || 'prediction') === 'prediction' ? 'var(--primary)' : undefined,
+                                color: (previewModes[cap.id] || 'prediction') === 'prediction' ? 'var(--primary)' : undefined,
+                              }}
+                              onClick={() => setPreviewModes({ ...previewModes, [cap.id]: 'prediction' })}
+                            >
+                              Prediction
+                            </button>
+                            <button
+                              type="button"
+                              className={`preset-btn`}
+                              style={{
+                                borderColor: previewModes[cap.id] === 'raw' ? 'var(--primary)' : undefined,
+                                color: previewModes[cap.id] === 'raw' ? 'var(--primary)' : undefined,
+                              }}
+                              onClick={() => setPreviewModes({ ...previewModes, [cap.id]: 'raw' })}
+                            >
+                              Raw
+                            </button>
+                          </div>
+                        </div>
+
+                        <div
+                          className="camera-frame-wrapper"
+                          onClick={() =>
+                            setSelectedImage({
+                              primary: (previewModes[cap.id] || 'prediction') === 'raw' ? cap.raw_image_url : cap.prediction_image_url,
+                              fallback: cap.raw_image_url,
+                              rawUrl: cap.raw_image_url,
+                              predUrl: cap.prediction_image_url,
+                              mode: previewModes[cap.id] || 'prediction',
+                            })
+                          }
+                          style={{ cursor: 'pointer' }}
+                        >
+                          <AuthenticatedImage
+                            src={(previewModes[cap.id] || 'prediction') === 'raw' ? cap.raw_image_url : cap.prediction_image_url}
+                            fallbackSrc={cap.raw_image_url}
+                            token={token}
+                            alt={`Capture ${cap.id.slice(0, 8)}`}
+                            onAuthError={handleLogout}
+                          />
+                        </div>
                       </div>
 
                       <div style={{ display: 'flex', flexDirection: 'column', gap: '0.85rem' }}>
@@ -1575,6 +1634,31 @@ function AdminDashboard({ navigate }) {
                               <option value="dry">DRY</option>
                             </select>
                           </div>
+                        </div>
+
+                        {/* Detections, Confidence Scores & Bounding Boxes */}
+                        <div style={{ background: 'var(--bg-subtle)', border: '1px solid var(--border-color)', borderRadius: '8px', padding: '0.65rem 0.75rem' }}>
+                          <div style={{ fontSize: '0.72rem', fontWeight: 700, color: 'var(--text-muted)', marginBottom: '0.35rem', textTransform: 'uppercase' }}>
+                            Detections ({(cap.detections || []).length}) · State: {(cap.inference_state || 'detected').toUpperCase()}
+                          </div>
+                          {(!cap.detections || cap.detections.length === 0) ? (
+                            <div style={{ fontSize: '0.78rem', color: 'var(--text-muted)' }}>No object detections recorded.</div>
+                          ) : (
+                            <div style={{ display: 'flex', flexDirection: 'column', gap: '0.3rem' }}>
+                              {cap.detections.map((d) => (
+                                <div key={d.id} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '0.76rem', gap: '0.5rem', flexWrap: 'wrap' }}>
+                                  <span>
+                                    <WasteBadge value={d.final_class || d.ai_class} />{' '}
+                                    <strong style={{ fontFamily: 'var(--font-mono)' }}>{(d.ai_confidence * 100).toFixed(1)}%</strong>{' '}
+                                    <span style={{ color: 'var(--text-muted)' }}>({d.compartment || 'unknown'})</span>
+                                  </span>
+                                  <span style={{ fontFamily: 'var(--font-mono)', fontSize: '0.7rem', color: 'var(--text-muted)' }}>
+                                    bbox: [{Math.round(d.bbox_x)}, {Math.round(d.bbox_y)}, {Math.round(d.bbox_width)}×{Math.round(d.bbox_height)}]
+                                  </span>
+                                </div>
+                              ))}
+                            </div>
+                          )}
                         </div>
 
                         <div>
@@ -1617,7 +1701,19 @@ function AdminDashboard({ navigate }) {
             )}
 
             {/* Audit History Table */}
-            <RecentActivityTable captures={allCaptures} onViewImage={setSelectedImage} />
+            <RecentActivityTable
+              captures={allCaptures}
+              subtitle="All captured records (protected admin previews)"
+              onViewImage={(cap) =>
+                setSelectedImage({
+                  primary: cap.prediction_image_url,
+                  fallback: cap.raw_image_url,
+                  rawUrl: cap.raw_image_url,
+                  predUrl: cap.prediction_image_url,
+                  mode: 'prediction',
+                })
+              }
+            />
           </div>
         )}
 
@@ -1924,16 +2020,43 @@ function AdminDashboard({ navigate }) {
         <div className="modal-overlay" onClick={() => setSelectedImage(null)}>
           <div className="modal-content" onClick={(e) => e.stopPropagation()}>
             <div className="card-header">
-              <span style={{ fontWeight: 700 }}>Image Inspection</span>
-              <button className="btn btn-secondary" onClick={() => setSelectedImage(null)}>
-                ✕
-              </button>
+              <span style={{ fontWeight: 700 }}>
+                Image Inspection ({selectedImage.mode === 'raw' ? 'Raw Camera' : 'Annotated Prediction'})
+              </span>
+              <div style={{ display: 'flex', gap: '0.4rem', alignItems: 'center' }}>
+                {selectedImage.predUrl && selectedImage.rawUrl && (
+                  <>
+                    <button
+                      type="button"
+                      className={`btn ${selectedImage.mode !== 'raw' ? 'btn-primary' : 'btn-secondary'}`}
+                      style={{ padding: '0.25rem 0.6rem', fontSize: '0.75rem' }}
+                      onClick={() => setSelectedImage({ ...selectedImage, primary: selectedImage.predUrl, mode: 'prediction' })}
+                    >
+                      Prediction
+                    </button>
+                    <button
+                      type="button"
+                      className={`btn ${selectedImage.mode === 'raw' ? 'btn-primary' : 'btn-secondary'}`}
+                      style={{ padding: '0.25rem 0.6rem', fontSize: '0.75rem' }}
+                      onClick={() => setSelectedImage({ ...selectedImage, primary: selectedImage.rawUrl, mode: 'raw' })}
+                    >
+                      Raw
+                    </button>
+                  </>
+                )}
+                <button className="btn btn-secondary" onClick={() => setSelectedImage(null)}>
+                  ✕
+                </button>
+              </div>
             </div>
-            <div style={{ padding: '1rem', background: '#0f172a', textAlign: 'center' }}>
-              <img
-                src={selectedImage}
+            <div style={{ padding: '1rem', background: '#0f172a', textAlign: 'center', minHeight: '240px', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+              <AuthenticatedImage
+                src={selectedImage.primary}
+                fallbackSrc={selectedImage.fallback}
+                token={token}
                 alt="Detailed inspection"
                 style={{ maxWidth: '100%', maxHeight: '75vh', objectFit: 'contain' }}
+                onAuthError={handleLogout}
               />
             </div>
           </div>
