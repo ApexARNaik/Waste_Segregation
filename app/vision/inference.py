@@ -191,7 +191,7 @@ class VisionInferenceService:
                         score = float(box.conf[0].item())
                         cls_name = self._class_names.get(cls_id, "unknown").lower()
 
-                        if cls_name not in REQUIRED_CLASSES:
+                        if cls_name not in REQUIRED_CLASSES or score <= conf:
                             continue
 
                         xyxy = box.xyxy[0].tolist()

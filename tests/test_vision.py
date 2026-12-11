@@ -122,16 +122,27 @@ def test_empty_versus_uncertain_states(tmp_path):
         assert res_empty["left_result"] == "empty"
         assert res_empty["right_result"] == "empty"
 
-        # 2. Low-confidence detection -> uncertain
-        uncertain_res = MagicMock()
-        uncertain_res.boxes = [_make_mock_box(cls_id=0, conf=0.30, xyxy=[60.0, 100.0, 200.0, 250.0])]
-        uncertain_res.plot.return_value = np.zeros((480, 640, 3), dtype=np.uint8)
-        mock_yolo.predict.return_value = [uncertain_res]
+        # 2. Detection strictly > 0.10 (e.g. 0.12) is retained without low-confidence uncertainty flagging
+        valid_low_res = MagicMock()
+        valid_low_res.boxes = [_make_mock_box(cls_id=0, conf=0.12, xyxy=[60.0, 100.0, 200.0, 250.0])]
+        valid_low_res.plot.return_value = np.zeros((480, 640, 3), dtype=np.uint8)
+        mock_yolo.predict.return_value = [valid_low_res]
 
-        res_uncertain = service.predict(img_path, capture_id="uncertain_cap")
-        assert res_uncertain["inference_state"] == "uncertain"
-        assert res_uncertain["review_required"] is True
-        assert "low_confidence_detection" in res_uncertain["review_reasons"]
+        res_low = service.predict(img_path, capture_id="valid_low_cap", confidence_threshold=0.10)
+        assert res_low["inference_state"] == "detected"
+        assert res_low["review_required"] is False
+        assert len(res_low["detections"]) == 1
+        assert res_low["detections"][0]["ai_confidence"] == 0.12
+
+        # 3. Detection <= 0.10 is excluded
+        at_thresh_res = MagicMock()
+        at_thresh_res.boxes = [_make_mock_box(cls_id=0, conf=0.10, xyxy=[60.0, 100.0, 200.0, 250.0])]
+        at_thresh_res.plot.return_value = np.zeros((480, 640, 3), dtype=np.uint8)
+        mock_yolo.predict.return_value = [at_thresh_res]
+
+        res_at = service.predict(img_path, capture_id="at_thresh_cap", confidence_threshold=0.10)
+        assert res_at["inference_state"] == "empty"
+        assert len(res_at["detections"]) == 0
 
 
 def test_inference_missing_image_graceful(tmp_path):

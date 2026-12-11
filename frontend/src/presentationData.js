@@ -13,7 +13,7 @@ export const PRESENTATION_HEALTH = {
     status: 'ready',
     model_path: 'models/waste_models_v2.pt',
     classes: { 0: 'dry', 1: 'wet', 2: 'metal' },
-    confidence_threshold: 0.25,
+    confidence_threshold: 0.10,
   },
 };
 
@@ -151,15 +151,14 @@ export const PRESENTATION_CAPTURES = [
     status: 'approved',
     model_id: 'waste_models_v2',
     left_result: 'wet',
-    right_result: 'dry',
+    right_result: 'empty',
     inference_state: 'detected',
     review_required: 0,
     decision_source: 'vision_and_sensors_agree',
     segregation_status: 'completed',
-    image_url: buildDualBoxSvg('wet', 'dry'),
+    image_url: buildDualBoxSvg('wet', 'empty'),
     detections: [
       { id: 'demo-det-5', item_index: 0, final_class: 'wet', ai_confidence: 0.89, bbox_x: 100, bbox_y: 160, bbox_width: 120, bbox_height: 110, compartment: 'left', compartment_conflict: 0 },
-      { id: 'demo-det-6', item_index: 1, final_class: 'dry', ai_confidence: 0.88, bbox_x: 430, bbox_y: 165, bbox_width: 110, bbox_height: 105, compartment: 'right', compartment_conflict: 0 },
     ],
   },
   {

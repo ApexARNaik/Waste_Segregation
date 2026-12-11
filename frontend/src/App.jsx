@@ -383,7 +383,7 @@ function DualCompartmentViewer({ capture, midpointX = 0.5, showOverlay = true, o
           </div>
 
           <div className="compartment-box">
-            <div className="compartment-box-label">Right Compartment (Metal / Dry)</div>
+            <div className="compartment-box-label">Right Compartment (Metal)</div>
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
               <WasteBadge value={capture.right_result || 'empty'} />
               <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>
@@ -422,13 +422,16 @@ function DualCompartmentViewer({ capture, midpointX = 0.5, showOverlay = true, o
                       : 'badge-wet'
                   }`}
                 >
-                  {(d.final_class || d.ai_class || '').toUpperCase()} {(d.ai_confidence * 100).toFixed(0)}% ({d.compartment || '?'})
+                  {(d.final_class || d.ai_class || '').toUpperCase()} {(d.ai_confidence * 100).toFixed(1)}% ({d.compartment || '?'})
                 </span>
               ))
             )}
           </div>
 
-          <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', flexWrap: 'wrap' }}>
+            {!['empty/empty', 'dry/empty', 'wet/empty', 'empty/metal', 'dry/metal', 'wet/metal'].includes(
+              `${(capture.left_result || 'empty').toLowerCase()}/${(capture.right_result || 'empty').toLowerCase()}`
+            ) && <span className="badge badge-conflict">UNSUPPORTED ARRANGEMENT</span>}
             <span className="status-pill online">APPROVED</span>
             <SegregationBadge status={capture.segregation_status} />
           </div>
@@ -747,7 +750,7 @@ function PublicDashboard({ navigate }) {
 
   useEffect(() => {
     fetchPublicData();
-    const interval = setInterval(fetchPublicData, 5000);
+    const interval = setInterval(fetchPublicData, 1000);
     return () => clearInterval(interval);
   }, [fetchPublicData]);
 
@@ -1127,6 +1130,8 @@ function AdminDashboard({ navigate }) {
   const [previewModes, setPreviewModes] = useState({}); // { [captureId]: 'prediction' | 'raw' }
   const [selectedImage, setSelectedImage] = useState(null);
   const [isCapturing, setIsCapturing] = useState(false);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const [autoApprovalInfo, setAutoApprovalInfo] = useState({ enabled: true, delay_seconds: 5 });
 
   // Actuator control states
   const [servoAngle, setServoAngle] = useState(90);
@@ -1190,9 +1195,12 @@ function AdminDashboard({ navigate }) {
           compartment_midpoint_x: rc.compartment_midpoint_x ?? 0.5,
           compartment_barrier_margin: rc.compartment_barrier_margin ?? 0.04,
           show_compartment_overlay: rc.show_compartment_overlay ?? true,
-          model_confidence: rc.model_confidence ?? 0.25,
-          uncertain_confidence_threshold: rc.uncertain_confidence_threshold ?? 0.45,
+          model_confidence: rc.model_confidence ?? 0.10,
+          uncertain_confidence_threshold: rc.uncertain_confidence_threshold ?? 0.10,
         });
+        if (cfgPayload.auto_approval) {
+          setAutoApprovalInfo(cfgPayload.auto_approval);
+        }
       }
       if (sensorLatestRes.ok) setAdminSensorData(await sensorLatestRes.json());
       if (sensorStatusRes.ok) setAdminSensorStatus(await sensorStatusRes.json());
@@ -1203,9 +1211,14 @@ function AdminDashboard({ navigate }) {
 
   useEffect(() => {
     fetchAdminData();
-    const interval = setInterval(fetchAdminData, 3500);
+    const interval = setInterval(fetchAdminData, 1500);
     return () => clearInterval(interval);
   }, [fetchAdminData]);
+
+  useEffect(() => {
+    const tick = setInterval(() => setNowMs(Date.now()), 1000);
+    return () => clearInterval(tick);
+  }, []);
 
   const triggerCapture = async () => {
     setIsCapturing(true);
@@ -1536,11 +1549,31 @@ function AdminDashboard({ navigate }) {
                 <p style={{ fontWeight: 600, color: 'var(--text-primary)' }}>Pending Review Queue is Empty</p>
               </div>
             ) : (
-              pendingCaptures.map((cap) => (
+              pendingCaptures.map((cap) => {
+                const autoSecondsLeft =
+                  autoApprovalInfo.enabled && cap.auto_approve_at
+                    ? Math.max(0, Math.ceil((new Date(cap.auto_approve_at).getTime() - nowMs) / 1000))
+                    : null;
+                const currentLeft = cap.left_final_class || cap.left_result || 'empty';
+                const currentRight = cap.right_final_class || cap.right_result || 'empty';
+                const isSupportedArrangement = ['empty/empty', 'dry/empty', 'wet/empty', 'empty/metal', 'dry/metal', 'wet/metal'].includes(
+                  `${currentLeft.toLowerCase()}/${currentRight.toLowerCase()}`
+                );
+
+                return (
                 <div key={cap.id} className="card">
                   <div className="card-header">
                     <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem', flexWrap: 'wrap' }}>
                       <span className="status-pill pending">PENDING</span>
+                      {autoSecondsLeft !== null && (
+                        <span className="status-pill online">
+                          <Clock size={12} />
+                          {autoSecondsLeft > 0 ? `Auto-approving in ${autoSecondsLeft}s` : 'Auto-approving...'}
+                        </span>
+                      )}
+                      {!isSupportedArrangement && (
+                        <span className="badge badge-conflict">UNSUPPORTED ARRANGEMENT</span>
+                      )}
                       {cap.review_required ? <span className="badge badge-conflict">FLAGGED: {cap.review_reason || 'REVIEW'}</span> : null}
                       <span style={{ fontFamily: 'var(--font-mono)', fontSize: '0.78rem', color: 'var(--text-muted)' }}>
                         ID: {cap.id.slice(0, 8)}...
@@ -1610,12 +1643,15 @@ function AdminDashboard({ navigate }) {
                       <div style={{ display: 'flex', flexDirection: 'column', gap: '0.85rem' }}>
                         <div className="compartment-pair" style={{ marginTop: 0 }}>
                           <div className="compartment-box">
-                            <div className="compartment-box-label">Left Compartment</div>
+                            <div className="compartment-box-label">Left Compartment (Wet / Dry)</div>
                             <select
                               className="form-select"
-                              value={cap.left_final_class || cap.left_result || 'empty'}
+                              value={currentLeft}
                               onChange={(e) => handleCompartmentCorrection(cap.id, 'left', e.target.value)}
                             >
+                              {!['empty', 'wet', 'dry'].includes(currentLeft) && (
+                                <option value={currentLeft} disabled>{currentLeft.toUpperCase()} (Unsupported)</option>
+                              )}
                               <option value="empty">EMPTY</option>
                               <option value="wet">WET</option>
                               <option value="dry">DRY</option>
@@ -1623,15 +1659,17 @@ function AdminDashboard({ navigate }) {
                           </div>
 
                           <div className="compartment-box">
-                            <div className="compartment-box-label">Right Compartment</div>
+                            <div className="compartment-box-label">Right Compartment (Metal)</div>
                             <select
                               className="form-select"
-                              value={cap.right_final_class || cap.right_result || 'empty'}
+                              value={currentRight}
                               onChange={(e) => handleCompartmentCorrection(cap.id, 'right', e.target.value)}
                             >
+                              {!['empty', 'metal'].includes(currentRight) && (
+                                <option value={currentRight} disabled>{currentRight.toUpperCase()} (Unsupported)</option>
+                              )}
                               <option value="empty">EMPTY</option>
                               <option value="metal">METAL</option>
-                              <option value="dry">DRY</option>
                             </select>
                           </div>
                         </div>
@@ -1697,7 +1735,8 @@ function AdminDashboard({ navigate }) {
                     </div>
                   </div>
                 </div>
-              ))
+                );
+              })
             )}
 
             {/* Audit History Table */}

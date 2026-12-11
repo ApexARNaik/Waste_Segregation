@@ -3,17 +3,15 @@ from app.config import settings
 
 VALID_CLASSES = ("dry", "wet", "metal")
 LEFT_ALLOWED = {"wet", "dry", "empty"}
-RIGHT_ALLOWED = {"metal", "dry", "empty"}
+RIGHT_ALLOWED = {"metal", "empty"}
 
+# Six supported dual-compartment arrangements
 VALID_COMBINATIONS = {
     ("empty", "empty"),
     ("dry", "empty"),
     ("wet", "empty"),
-    ("empty", "dry"),
     ("empty", "metal"),
-    ("dry", "dry"),
     ("dry", "metal"),
-    ("wet", "dry"),
     ("wet", "metal"),
 }
 
@@ -26,25 +24,17 @@ def assign_compartment(
     barrier_margin: Optional[float] = None,
 ) -> Tuple[str, bool]:
     """
-    Assign a detection bounding box to 'left', 'right', or 'barrier_overlap'.
-    Returns (compartment, overlaps_barrier).
+    Assign a detection bounding box to 'left' or 'right' using its bounding-box
+    centre relative to the configured compartment midpoint.
+    Deterministic rule: centres strictly left of midpoint (< mid) -> 'left';
+    centres on or right of midpoint (>= mid) -> 'right'.
+    Barrier intersection does not discard or flag the detection.
     """
     if image_width <= 0:
-        return ("barrier_overlap", True)
+        return ("left", False)
 
     mid = settings.COMPARTMENT_MIDPOINT_X if midpoint_x is None else midpoint_x
-    margin = settings.COMPARTMENT_BARRIER_MARGIN if barrier_margin is None else barrier_margin
-
-    x_min_norm = bbox_x / float(image_width)
-    x_max_norm = (bbox_x + bbox_width) / float(image_width)
     x_center_norm = (bbox_x + bbox_width / 2.0) / float(image_width)
-
-    left_bound = mid - margin
-    right_bound = mid + margin
-
-    # Flag if ANY part of the bounding box intersects the barrier region [left_bound, right_bound]
-    if x_max_norm >= left_bound and x_min_norm <= right_bound:
-        return ("barrier_overlap", True)
 
     if x_center_norm < mid:
         return ("left", False)
@@ -59,34 +49,25 @@ def evaluate_compartments(
     uncertain_conf_threshold: Optional[float] = None,
 ) -> Dict[str, Any]:
     """
-    Evaluate all YOLO detections in a frame against dual-compartment rules.
-    Enforces:
-      - Left: wet, dry, or empty
-      - Right: metal, dry, or empty
-      - Barrier overlap flagged for review
-      - Prohibited-side detection flagged for review (not silently relabelled)
-      - Multiple conflicting classes in one compartment flagged for review
-      - Low confidence flagged as uncertain
+    Evaluate all YOLO detections in a frame against the six supported
+    dual-compartment rules:
+      - Left compartment: wet, dry, or empty
+      - Right compartment: metal or empty
+      - Prohibited-side detections are preserved and flagged for review (not relabelled)
+      - Multiple conflicting classes in one compartment are flagged for review
+      - No barrier_overlap or low-confidence-only uncertainty flagging
     """
-    conf_thresh = (
-        settings.UNCERTAIN_CONFIDENCE_THRESHOLD
-        if uncertain_conf_threshold is None
-        else uncertain_conf_threshold
-    )
-
     enriched_detections: List[Dict[str, Any]] = []
     left_classes: List[str] = []
     right_classes: List[str] = []
     review_reasons: List[str] = []
-    has_uncertain = False
 
     for det in detections:
         cls_name = str(det.get("ai_class", "")).strip().lower()
-        conf = float(det.get("ai_confidence", 0.0))
         bbox_x = float(det.get("bbox_x", 0.0))
         bbox_w = float(det.get("bbox_width", 0.0))
 
-        compartment, overlaps_barrier = assign_compartment(
+        compartment, _ = assign_compartment(
             bbox_x=bbox_x,
             bbox_width=bbox_w,
             image_width=image_width,
@@ -98,31 +79,20 @@ def evaluate_compartments(
         det_copy["compartment"] = compartment
         det_copy["compartment_conflict"] = False
 
-        if overlaps_barrier:
-            det_copy["compartment_conflict"] = True
-            has_uncertain = True
-            if "barrier_overlap" not in review_reasons:
-                review_reasons.append("barrier_overlap")
-
-        if conf < conf_thresh:
-            has_uncertain = True
-            if "low_confidence_detection" not in review_reasons:
-                review_reasons.append("low_confidence_detection")
-
         if compartment == "left":
             left_classes.append(cls_name)
             if cls_name not in LEFT_ALLOWED:
                 det_copy["compartment_conflict"] = True
-                has_uncertain = True
-                if "prohibited_side_left_metal" not in review_reasons:
-                    review_reasons.append("prohibited_side_left_metal")
-        elif compartment == "right":
+                reason = f"prohibited_side_left_{cls_name}"
+                if reason not in review_reasons:
+                    review_reasons.append(reason)
+        else:
             right_classes.append(cls_name)
             if cls_name not in RIGHT_ALLOWED:
                 det_copy["compartment_conflict"] = True
-                has_uncertain = True
-                if "prohibited_side_right_wet" not in review_reasons:
-                    review_reasons.append("prohibited_side_right_wet")
+                reason = f"prohibited_side_right_{cls_name}"
+                if reason not in review_reasons:
+                    review_reasons.append(reason)
 
         enriched_detections.append(det_copy)
 
@@ -139,16 +109,16 @@ def evaluate_compartments(
     left_result = _summarize_side(left_classes, "left")
     right_result = _summarize_side(right_classes, "right")
 
-    if len(enriched_detections) == 0:
-        inference_state = "empty"
-    elif review_reasons or has_uncertain:
-        inference_state = "uncertain"
-    else:
-        inference_state = "detected"
-
     combo_valid = (left_result, right_result) in VALID_COMBINATIONS
     if not combo_valid and "invalid_compartment_combination" not in review_reasons:
         review_reasons.append("invalid_compartment_combination")
+
+    if len(enriched_detections) == 0:
+        inference_state = "empty"
+    elif review_reasons:
+        inference_state = "uncertain"
+    else:
+        inference_state = "detected"
 
     return {
         "detections": enriched_detections,

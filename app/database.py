@@ -1,7 +1,7 @@
 import json
 import sqlite3
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional, Union, Dict, Any, List
 from app.config import settings
@@ -31,6 +31,8 @@ CREATE TABLE IF NOT EXISTS captures (
     sensor_snapshot_json TEXT,
     segregation_status TEXT NOT NULL DEFAULT 'not_started',
     event_group_id TEXT,
+    approval_mode TEXT,
+    auto_approve_at TEXT,
     created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
 );
 
@@ -161,6 +163,8 @@ def migrate_db(conn: sqlite3.Connection) -> None:
         ("sensor_snapshot_json", "TEXT"),
         ("segregation_status", "TEXT NOT NULL DEFAULT 'not_started'"),
         ("event_group_id", "TEXT"),
+        ("approval_mode", "TEXT"),
+        ("auto_approve_at", "TEXT"),
     ]
     for col_name, col_def in cap_v2_cols:
         if col_name not in existing_cap_cols:
@@ -196,11 +200,23 @@ def create_capture_with_detections(
     sensor_snapshot: Optional[Dict[str, Any]] = None,
     segregation_status: str = "not_started",
     event_group_id: Optional[str] = None,
+    auto_approve_at: Optional[str] = None,
 ) -> str:
     """Atomically record a new capture and its detections with pending status."""
     cid = capture_id if capture_id else str(uuid.uuid4())
-    now_iso = captured_at or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    now_dt = datetime.now(timezone.utc)
+    now_iso = captured_at or now_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
     sensor_json = json.dumps(sensor_snapshot) if sensor_snapshot is not None else None
+
+    computed_auto_approve_at = auto_approve_at
+    if (
+        computed_auto_approve_at is None
+        and settings.AUTO_APPROVAL_ENABLED
+        and inference_state not in ("inference_failed", "model_unavailable")
+    ):
+        computed_auto_approve_at = (
+            now_dt + timedelta(seconds=settings.AUTO_APPROVAL_DELAY_SECONDS)
+        ).strftime("%Y-%m-%dT%H:%M:%SZ")
 
     conn = get_connection(db_path)
     try:
@@ -210,9 +226,10 @@ def create_capture_with_detections(
                 INSERT INTO captures (
                     id, image_path, prediction_image_path, source, model_id, captured_at, status,
                     left_result, right_result, inference_state, review_required, review_reason,
-                    decision_source, sensor_snapshot_json, segregation_status, event_group_id
+                    decision_source, sensor_snapshot_json, segregation_status, event_group_id,
+                    auto_approve_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
                 """,
                 (
                     cid,
@@ -230,6 +247,7 @@ def create_capture_with_detections(
                     sensor_json,
                     segregation_status,
                     event_group_id,
+                    computed_auto_approve_at,
                 ),
             )
 
@@ -271,12 +289,18 @@ def approve_capture(
     reviewer: str = "admin",
     note: Optional[str] = None,
     db_path: Optional[Union[Path, str]] = None,
+    approval_mode: str = "manual",
 ) -> Dict[str, Any]:
     """
-    Approve a pending capture in a transaction.
-    Sets final_class = ai_class for any detection where final_class was unset.
-    Records audit entry in review_events.
+    Atomically and idempotently approve a pending capture.
+    - Preserves any corrections made during the countdown.
+    - Never overwrites an already approved or rejected record when called automatically.
+    - Never auto-approves failed inference or model-unavailable records.
+    - Records approval_mode ('manual' or 'automatic') in captures and review_events.
     """
+    if approval_mode not in ("manual", "automatic"):
+        raise ValueError("approval_mode must be 'manual' or 'automatic'")
+
     conn = get_connection(db_path)
     now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     try:
@@ -287,7 +311,16 @@ def approve_capture(
             if not cap:
                 raise KeyError(f"Capture {capture_id} not found.")
 
-            # Update final_class for unreviewed detections
+            # Idempotency & race safety: do not overwrite already reviewed records
+            if cap["status"] == "approved":
+                return get_capture_by_id(capture_id, db_path=db_path)
+            if cap["status"] == "rejected":
+                return get_capture_by_id(capture_id, db_path=db_path)
+
+            if approval_mode == "automatic" and cap["inference_state"] in ("inference_failed", "model_unavailable"):
+                return get_capture_by_id(capture_id, db_path=db_path)
+
+            # Update final_class ONLY for unreviewed detections (preserves admin corrections)
             cursor.execute(
                 """
                 UPDATE detections
@@ -297,34 +330,86 @@ def approve_capture(
                 (capture_id,),
             )
 
-            # Update capture status and finalize compartment classifications if unset
+            effective_reviewer = "auto_approval" if approval_mode == "automatic" else reviewer
+            effective_note = note if note else (
+                "Automatically approved after countdown" if approval_mode == "automatic" else "Manually approved"
+            )
+
+            # Atomic conditional update ensures only pending records transition to approved
             cursor.execute(
                 """
                 UPDATE captures
                 SET status = 'approved',
+                    approval_mode = ?,
                     reviewed_at = ?,
                     reviewed_by = ?,
-                    admin_note = ?,
+                    admin_note = COALESCE(NULLIF(?, ''), admin_note),
                     left_final_class = COALESCE(left_final_class, left_result, 'empty'),
                     right_final_class = COALESCE(right_final_class, right_result, 'empty')
-                WHERE id = ?;
+                WHERE id = ? AND status = 'pending';
                 """,
-                (now_iso, reviewer, note, capture_id),
+                (approval_mode, now_iso, effective_reviewer, note or "", capture_id),
             )
 
-            # Record review event
-            event_id = str(uuid.uuid4())
-            cursor.execute(
-                """
-                INSERT INTO review_events (id, capture_id, action, reviewer, note)
-                VALUES (?, ?, 'approved', ?, ?);
-                """,
-                (event_id, capture_id, reviewer, note),
-            )
+            if cursor.rowcount > 0:
+                event_id = str(uuid.uuid4())
+                cursor.execute(
+                    """
+                    INSERT INTO review_events (id, capture_id, action, new_class, reviewer, note)
+                    VALUES (?, ?, 'approved', ?, ?, ?);
+                    """,
+                    (event_id, capture_id, approval_mode, effective_reviewer, effective_note),
+                )
 
         return get_capture_by_id(capture_id, db_path=db_path)
     finally:
         conn.close()
+
+
+def process_due_auto_approvals(
+    delay_seconds: Optional[float] = None,
+    db_path: Optional[Union[Path, str]] = None,
+) -> List[str]:
+    """
+    Find all pending captures whose auto-approval countdown has elapsed and
+    approve them atomically. Handles pending records across backend restarts.
+    """
+    delay = int(round(delay_seconds if delay_seconds is not None else settings.AUTO_APPROVAL_DELAY_SECONDS))
+    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    conn = get_connection(db_path)
+    try:
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            SELECT id
+            FROM captures
+            WHERE status = 'pending'
+              AND COALESCE(inference_state, 'detected') NOT IN ('inference_failed', 'model_unavailable')
+              AND (
+                (auto_approve_at IS NOT NULL AND auto_approve_at <= ?)
+                OR (auto_approve_at IS NULL AND datetime(captured_at, '+' || ? || ' seconds') <= datetime(?))
+              )
+            ORDER BY captured_at ASC;
+            """,
+            (now_iso, delay, now_iso),
+        )
+        due_ids = [row["id"] for row in cursor.fetchall()]
+    finally:
+        conn.close()
+
+    approved_ids: List[str] = []
+    for cid in due_ids:
+        updated = approve_capture(
+            capture_id=cid,
+            reviewer="auto_approval",
+            note=f"Automatically approved after {delay}s countdown",
+            db_path=db_path,
+            approval_mode="automatic",
+        )
+        if updated and updated.get("status") == "approved" and updated.get("approval_mode") == "automatic":
+            approved_ids.append(cid)
+    return approved_ids
 
 
 def reject_capture(
@@ -504,7 +589,7 @@ def correct_capture_compartments(
     and record an audit trail in review_events.
     """
     valid_left = {"wet", "dry", "empty"}
-    valid_right = {"metal", "dry", "empty"}
+    valid_right = {"metal", "empty"}
 
     if left_final_class is not None and left_final_class not in valid_left:
         raise ValueError(f"Invalid left compartment class: {left_final_class}. Allowed: {sorted(valid_left)}")

@@ -13,6 +13,8 @@ from app.database import (
     get_capture_by_id,
     get_public_stats,
     init_db,
+    process_due_auto_approvals,
+    reject_capture,
     update_segregation_status,
 )
 from app.main import app
@@ -36,10 +38,11 @@ def auth_headers():
 
 
 # =====================================================================
-# 1. Dual-Compartment Assignment & All 9 Valid Combinations
+# 1. Dual-Compartment Assignment & All 6 Supported Combinations
 # =====================================================================
 @pytest.mark.parametrize("left_cls,right_cls", sorted(VALID_COMBINATIONS))
-def test_all_nine_valid_compartment_combinations(left_cls, right_cls):
+def test_all_six_supported_compartment_combinations(left_cls, right_cls):
+    assert len(VALID_COMBINATIONS) == 6
     detections = []
     if left_cls != "empty":
         detections.append({
@@ -68,7 +71,7 @@ def test_all_nine_valid_compartment_combinations(left_cls, right_cls):
 
 
 def test_prohibited_side_detection_flagged_not_relabelled():
-    # Metal on left is prohibited; Wet on right is prohibited
+    # Metal on left is prohibited; Wet or Dry on right is prohibited
     detections = [
         {"ai_class": "metal", "ai_confidence": 0.93, "bbox_x": 50.0, "bbox_y": 100.0, "bbox_width": 120.0, "bbox_height": 100.0},
         {"ai_class": "wet", "ai_confidence": 0.88, "bbox_x": 440.0, "bbox_y": 100.0, "bbox_width": 120.0, "bbox_height": 100.0},
@@ -81,33 +84,43 @@ def test_prohibited_side_detection_flagged_not_relabelled():
     assert "prohibited_side_left_metal" in res["review_reasons"]
     assert "prohibited_side_right_wet" in res["review_reasons"]
 
+    # Dry on right is also unsupported in the 6 arrangements and must not be silently relabelled
+    res_right_dry = evaluate_compartments(
+        [{"ai_class": "dry", "ai_confidence": 0.85, "bbox_x": 440.0, "bbox_y": 100.0, "bbox_width": 120.0, "bbox_height": 100.0}],
+        image_width=640,
+        midpoint_x=0.5,
+    )
+    assert res_right_dry["right_result"] == "dry"
+    assert res_right_dry["combination_valid"] is False
+    assert res_right_dry["review_required"] is True
+    assert "prohibited_side_right_dry" in res_right_dry["review_reasons"]
 
-def test_barrier_overlap_detection():
-    # 1. Object centered at x=320 (midpoint 0.5 of 640) overlaps barrier
-    detections_center = [
-        {"ai_class": "dry", "ai_confidence": 0.91, "bbox_x": 260.0, "bbox_y": 100.0, "bbox_width": 120.0, "bbox_height": 100.0},
+
+def test_barrier_crossing_assigned_by_center_without_flagging():
+    # 1. Object centered exactly at midpoint (320/640 = 0.5) -> deterministic 'right'
+    detections_exact_mid = [
+        {"ai_class": "metal", "ai_confidence": 0.91, "bbox_x": 260.0, "bbox_y": 100.0, "bbox_width": 120.0, "bbox_height": 100.0},
     ]
-    res_center = evaluate_compartments(detections_center, image_width=640, midpoint_x=0.5, barrier_margin=0.04)
-    assert res_center["detections"][0]["compartment"] == "barrier_overlap"
-    assert res_center["detections"][0]["compartment_conflict"] is True
-    assert res_center["review_required"] is True
-    assert "barrier_overlap" in res_center["review_reasons"]
+    res_mid = evaluate_compartments(detections_exact_mid, image_width=640, midpoint_x=0.5)
+    assert res_mid["detections"][0]["compartment"] == "right"
+    assert res_mid["review_required"] is False
+    assert "barrier_overlap" not in res_mid["review_reasons"]
 
-    # 2. Partial overlap from left side: center is on left (< 0.46), but right edge (305/640 = 0.476) intersects [0.46, 0.54]
-    detections_left_edge = [
+    # 2. Partial barrier crossing with center on left (< 0.5) -> 'left', no barrier_overlap flag
+    detections_left = [
         {"ai_class": "wet", "ai_confidence": 0.90, "bbox_x": 165.0, "bbox_y": 100.0, "bbox_width": 140.0, "bbox_height": 100.0},
     ]
-    res_left = evaluate_compartments(detections_left_edge, image_width=640, midpoint_x=0.5, barrier_margin=0.04)
-    assert res_left["detections"][0]["compartment"] == "barrier_overlap"
-    assert res_left["review_required"] is True
+    res_left = evaluate_compartments(detections_left, image_width=640, midpoint_x=0.5)
+    assert res_left["detections"][0]["compartment"] == "left"
+    assert res_left["review_required"] is False
 
-    # 3. Partial overlap from right side: center is on right (> 0.54), but left edge (335/640 = 0.523) intersects [0.46, 0.54]
-    detections_right_edge = [
-        {"ai_class": "metal", "ai_confidence": 0.92, "bbox_x": 335.0, "bbox_y": 100.0, "bbox_width": 140.0, "bbox_height": 100.0},
+    # 3. Partial barrier crossing with center on right (> 0.5) -> 'right', no barrier_overlap flag
+    detections_right = [
+        {"ai_class": "metal", "ai_confidence": 0.92, "bbox_x": 310.0, "bbox_y": 100.0, "bbox_width": 140.0, "bbox_height": 100.0},
     ]
-    res_right = evaluate_compartments(detections_right_edge, image_width=640, midpoint_x=0.5, barrier_margin=0.04)
-    assert res_right["detections"][0]["compartment"] == "barrier_overlap"
-    assert res_right["review_required"] is True
+    res_right = evaluate_compartments(detections_right, image_width=640, midpoint_x=0.5)
+    assert res_right["detections"][0]["compartment"] == "right"
+    assert res_right["review_required"] is False
 
 
 def test_multiple_conflicting_classes_in_one_compartment():
@@ -434,3 +447,74 @@ def test_admin_protected_image_serving_and_public_privacy(tmp_path, auth_headers
         assert client.get(f"/api/public/images/{cid}").status_code == 404
         approve_capture(cid, db_path=db_file)
         assert client.get(f"/api/public/images/{cid}").status_code == 200
+
+
+def test_auto_approval_countdown_idempotency_and_corrections(isolated_db):
+    # 1. Due pending capture with admin correction made during countdown
+    cid_due = create_capture_with_detections(
+        image_path="due.jpg",
+        prediction_image_path="due_pred.jpg",
+        model_id="v2",
+        captured_at="2020-01-01T00:00:00Z",
+        auto_approve_at="2020-01-01T00:00:05Z",
+        left_result="dry",
+        right_result="metal",
+        detections=[
+            {"ai_class": "dry", "ai_confidence": 0.72, "bbox_x": 50, "bbox_y": 50, "bbox_width": 60, "bbox_height": 60, "compartment": "left"},
+        ],
+        db_path=isolated_db,
+    )
+    # Admin corrects left compartment during countdown
+    correct_capture_compartments(cid_due, left_final_class="wet", db_path=isolated_db)
+
+    # 2. Rejected capture must NEVER be overwritten by auto-approval
+    cid_rejected = create_capture_with_detections(
+        image_path="rej.jpg",
+        prediction_image_path="rej_pred.jpg",
+        model_id="v2",
+        captured_at="2020-01-01T00:00:00Z",
+        auto_approve_at="2020-01-01T00:00:05Z",
+        db_path=isolated_db,
+    )
+    reject_capture(cid_rejected, db_path=isolated_db)
+
+    # 3. Failed inference capture must NEVER be auto-approved
+    cid_failed = create_capture_with_detections(
+        image_path="fail.jpg",
+        prediction_image_path=None,
+        model_id="v2",
+        captured_at="2020-01-01T00:00:00Z",
+        inference_state="inference_failed",
+        db_path=isolated_db,
+    )
+
+    # 4. Future pending capture not yet due
+    cid_future = create_capture_with_detections(
+        image_path="future.jpg",
+        prediction_image_path="future_pred.jpg",
+        model_id="v2",
+        captured_at="2099-01-01T00:00:00Z",
+        auto_approve_at="2099-01-01T00:00:05Z",
+        db_path=isolated_db,
+    )
+
+    approved = process_due_auto_approvals(delay_seconds=5, db_path=isolated_db)
+    assert approved == [cid_due]
+
+    # Verify due capture approved automatically, correction preserved, segregation separate
+    cap_due = get_capture_by_id(cid_due, db_path=isolated_db)
+    assert cap_due["status"] == "approved"
+    assert cap_due["approval_mode"] == "automatic"
+    assert cap_due["reviewed_by"] == "auto_approval"
+    assert cap_due["left_final_class"] == "wet"
+    assert cap_due["right_final_class"] == "metal"
+    assert cap_due["segregation_status"] == "not_started"
+
+    # Idempotency: running again does not re-approve or add duplicate review_events
+    assert process_due_auto_approvals(delay_seconds=5, db_path=isolated_db) == []
+    assert len([e for e in cap_due["review_events"] if e["action"] == "approved"]) == 1
+
+    # Verify rejected, failed, and future captures were untouched
+    assert get_capture_by_id(cid_rejected, db_path=isolated_db)["status"] == "rejected"
+    assert get_capture_by_id(cid_failed, db_path=isolated_db)["status"] == "pending"
+    assert get_capture_by_id(cid_future, db_path=isolated_db)["status"] == "pending"

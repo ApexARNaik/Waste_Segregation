@@ -28,7 +28,9 @@ Firmware location:
 - **IR Camera Triggering:**
   When both `CAMERA_ENABLED=true` and `SENSOR_CONTROLLER_ENABLED=true`, the backend triggers a single ESP32-CAM capture on debounced rising-edge detection of Arduino `D3` IR telemetry and requires the IR sensor to clear before rearming.
 - **Left Compartment**: `wet`, `dry`, or `empty`
-- **Right Compartment**: `metal`, `dry`, or `empty`
+- **Right Compartment**: `metal` or `empty`
+- **Supported Arrangements (6):** `Empty / Empty`, `Dry / Empty`, `Wet / Empty`, `Empty / Metal`, `Dry / Metal`, `Wet / Metal`.
+- **Detection Confidence & Auto-Approval:** `MODEL_CONFIDENCE=0.10` displays all valid detections strictly above `0.10`. When `AUTO_APPROVAL_ENABLED=true` and `AUTO_APPROVAL_DELAY_SECONDS=5`, valid pending captures are automatically approved on the backend after 5 seconds (preserving any admin corrections made during the countdown), without initiating physical motor movement.
 - **3-Class YOLO Model**: Place compatible `.pt` weights (exposing `dry`, `wet`, `metal` via `model.names`) at `models/waste_models_v2.pt` (or set `MODEL_PATH` in `.env`).
 - When the 3-class model is unavailable or incompatible, the backend and frontend start normally, report the model as `unavailable`, and disable real classification/sorting without falling back to legacy 2-class weights.
 

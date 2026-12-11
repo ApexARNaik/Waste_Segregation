@@ -73,14 +73,21 @@ class Settings:
         raw_model_path = os.getenv("MODEL_PATH", "models/waste_models_v2.pt").strip()
         self.MODEL_PATH = (BASE_DIR / raw_model_path).resolve() if not Path(raw_model_path).is_absolute() else Path(raw_model_path)
         try:
-            self.MODEL_CONFIDENCE = float(os.getenv("MODEL_CONFIDENCE", "0.25"))
+            self.MODEL_CONFIDENCE = float(os.getenv("MODEL_CONFIDENCE", "0.10"))
         except ValueError:
-            self.MODEL_CONFIDENCE = 0.25
+            self.MODEL_CONFIDENCE = 0.10
+
+        # Automatic approval workflow
+        self.AUTO_APPROVAL_ENABLED = os.getenv("AUTO_APPROVAL_ENABLED", "true").strip().lower() in ("1", "true", "yes")
+        try:
+            self.AUTO_APPROVAL_DELAY_SECONDS = max(1.0, float(os.getenv("AUTO_APPROVAL_DELAY_SECONDS", "5")))
+        except ValueError:
+            self.AUTO_APPROVAL_DELAY_SECONDS = 5.0
 
         try:
-            self.UNCERTAIN_CONFIDENCE_THRESHOLD = float(os.getenv("UNCERTAIN_CONFIDENCE_THRESHOLD", "0.45"))
+            self.UNCERTAIN_CONFIDENCE_THRESHOLD = float(os.getenv("UNCERTAIN_CONFIDENCE_THRESHOLD", "0.10"))
         except ValueError:
-            self.UNCERTAIN_CONFIDENCE_THRESHOLD = 0.45
+            self.UNCERTAIN_CONFIDENCE_THRESHOLD = 0.10
 
         # Arduino Uno R3 Sensor & Actuator Controller configuration
         self.SENSOR_CONTROLLER_ENABLED = os.getenv("SENSOR_CONTROLLER_ENABLED", "true").strip().lower() in ("1", "true", "yes")

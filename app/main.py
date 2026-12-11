@@ -9,6 +9,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from app.auto_approval import auto_approval_worker
 from app.camera.serial_worker import camera_worker
 from app.config import settings
 from app.sensors.serial_service import sensor_service
@@ -58,10 +59,13 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     else:
         sensor_service.set_ir_trigger_callback(None)
     sensor_service.start()
+    # 6. Start server-side automatic approval worker
+    auto_approval_worker.start()
 
     yield
 
     # Shutdown
+    auto_approval_worker.stop()
     sensor_service.set_ir_trigger_callback(None)
     sensor_service.stop()
     camera_worker.stop()
@@ -594,6 +598,10 @@ def get_admin_runtime_config(
     """Return runtime calibration, boundary, and model configuration."""
     return {
         "runtime_config": get_runtime_config(),
+        "auto_approval": {
+            "enabled": settings.AUTO_APPROVAL_ENABLED,
+            "delay_seconds": settings.AUTO_APPROVAL_DELAY_SECONDS,
+        },
         "model_status": vision_service.get_status(),
         "camera_status": camera_worker.get_status(),
         "sensor_status": sensor_service.get_status(),
