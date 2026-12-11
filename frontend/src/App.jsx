@@ -1141,7 +1141,7 @@ function AdminDashboard({ navigate }) {
   const [autoApprovalInfo, setAutoApprovalInfo] = useState({ enabled: true, delay_seconds: 5 });
 
   // Actuator control states
-  const [servoAngle, setServoAngle] = useState(90);
+  const [servoAngle, setServoAngle] = useState(80);
   const [stepperAngle, setStepperAngle] = useState(90);
   const [stepperSpeed, setStepperSpeed] = useState(5);
   const [actuatorLoading, setActuatorLoading] = useState(false);
@@ -1804,17 +1804,21 @@ function AdminDashboard({ navigate }) {
                   />
                 </div>
                 <div className="preset-btn-group">
-                  {[0, 45, 90, 135, 180].map((deg) => (
+                  {[
+                    { angle: 15, label: 'Open 1 (15°)' },
+                    { angle: 80, label: 'Close (80°)' },
+                    { angle: 165, label: 'Open 2 (165°)' },
+                  ].map(({ angle, label }) => (
                     <button
-                      key={deg}
+                      key={angle}
                       className="preset-btn"
                       disabled={actuatorLoading || !arduinoOnline}
                       onClick={() => {
-                        setServoAngle(deg);
-                        sendActuatorCommand('/api/admin/actuators/servo', { angle: deg }, `Servo set to ${deg}°`);
+                        setServoAngle(angle);
+                        sendActuatorCommand('/api/admin/actuators/servo', { angle }, `Servo set to ${angle}°`);
                       }}
                     >
-                      {deg}°
+                      {label}
                     </button>
                   ))}
                 </div>

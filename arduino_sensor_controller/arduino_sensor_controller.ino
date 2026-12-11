@@ -33,14 +33,13 @@
 
 #define SERIAL_BAUD 9600
 
-// Startup servo positioning: disabled by default until physically calibrated.
-// Set SERVO_STARTUP_ATTACH to 1 and adjust SERVO_STARTUP_ANGLE after calibration.
-#define SERVO_STARTUP_ATTACH 0
-#define SERVO_STARTUP_ANGLE  90
+// Calibrated servo positions: Closed = 80 deg, Open 1 = 15 deg, Open 2 = 165 deg.
+#define SERVO_STARTUP_ATTACH 1
+#define SERVO_STARTUP_ANGLE  80
 
-// Optional servo detachment after movement (disabled by default to preserve holding torque)
-#define DETACH_SERVO_ON_IDLE 0
-#define SERVO_SETTLE_MS      600
+// Detach servo after settling (1000 ms) to eliminate continuous servo jitter
+#define DETACH_SERVO_ON_IDLE 1
+#define SERVO_SETTLE_MS      1000
 
 // ================= PIN DEFINITIONS =================
 
@@ -103,7 +102,7 @@ const unsigned long TELEMETRY_INTERVAL_MS = 500;
 
 // ================= NON-BLOCKING TELEMETRY TX BUFFER =================
 
-char txBuffer[256];
+char txBuffer[384];
 int txLen = 0;
 int txPos = 0;
 bool txSending = false;
