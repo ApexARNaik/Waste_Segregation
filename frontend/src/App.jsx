@@ -22,7 +22,6 @@ import {
   BarChart3,
   Settings,
   Presentation,
-  Lock,
 } from 'lucide-react';
 import AuthenticatedImage from './AuthenticatedImage';
 import {
@@ -314,6 +313,19 @@ function RecentActivityChart({ captures }) {
   );
 }
 
+function normalizePublicCompartment(rawValue, detections, side) {
+  const val = (rawValue || '').toLowerCase();
+  if (val === 'dry' || val === 'wet' || val === 'metal' || val === 'empty') {
+    return val;
+  }
+  const sideDets = (detections || []).filter((d) => d.compartment === side);
+  if (sideDets.length > 0) {
+    const cls = (sideDets[0].final_class || sideDets[0].ai_class || '').toLowerCase();
+    if (cls === 'dry' || cls === 'wet' || cls === 'metal') return cls;
+  }
+  return 'empty';
+}
+
 function DualCompartmentViewer({ capture, midpointX = 0.5, showOverlay = true, onOpenModal }) {
   if (!capture) {
     return (
@@ -321,15 +333,12 @@ function DualCompartmentViewer({ capture, midpointX = 0.5, showOverlay = true, o
         <div className="card-header">
           <span className="section-title">
             <Camera size={18} color="var(--primary)" />
-            Latest Dual-Compartment Inspection
+            Latest Waste Detection
           </span>
         </div>
         <div className="card-body" style={{ textAlign: 'center', padding: '2.5rem 1.25rem', color: 'var(--text-muted)' }}>
           <Camera size={36} style={{ opacity: 0.35, marginBottom: '0.5rem' }} />
-          <p style={{ fontWeight: 600, color: 'var(--text-secondary)' }}>No approved captures available yet</p>
-          <p style={{ fontSize: '0.82rem', marginTop: '0.25rem' }}>
-            Approved dual-compartment detections will appear here once reviewed by the administrator.
-          </p>
+          <p style={{ fontWeight: 600, color: 'var(--text-secondary)' }}>Ready to detect waste.</p>
         </div>
       </div>
     );
@@ -337,13 +346,20 @@ function DualCompartmentViewer({ capture, midpointX = 0.5, showOverlay = true, o
 
   const leftPct = Math.round(midpointX * 100);
   const detections = capture.detections || [];
+  const leftClass = normalizePublicCompartment(capture.left_result, detections, 'left');
+  const rightClass = normalizePublicCompartment(capture.right_result, detections, 'right');
+
+  const formatClassTitle = (cls) => {
+    const c = (cls || '').toLowerCase();
+    return c ? c.charAt(0).toUpperCase() + c.slice(1) : 'Unknown';
+  };
 
   return (
     <div className="card">
       <div className="card-header">
         <span className="section-title">
           <Camera size={18} color="var(--primary)" />
-          Latest Dual-Compartment Inspection
+          Latest Waste Detection
         </span>
         <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
           <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)', fontFamily: 'var(--font-mono)' }}>
@@ -359,14 +375,9 @@ function DualCompartmentViewer({ capture, midpointX = 0.5, showOverlay = true, o
 
       <div className="card-body">
         <div className="camera-frame-wrapper">
-          <img src={capture.image_url} alt="Latest dual-compartment inspection" />
+          <img src={capture.image_url} alt="Latest waste detection" />
           {showOverlay && (
-            <>
-              <div className="compartment-divider-line" style={{ left: `${leftPct}%` }} />
-              <div className="compartment-divider-tag" style={{ left: `${leftPct}%` }}>
-                BARRIER ({leftPct}%)
-              </div>
-            </>
+            <div className="compartment-divider-line" style={{ left: `${leftPct}%` }} />
           )}
         </div>
 
@@ -375,7 +386,7 @@ function DualCompartmentViewer({ capture, midpointX = 0.5, showOverlay = true, o
           <div className="compartment-box">
             <div className="compartment-box-label">Left Compartment (Wet / Dry)</div>
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
-              <WasteBadge value={capture.left_result || 'empty'} />
+              <WasteBadge value={leftClass} />
               <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>
                 {detections.filter((d) => d.compartment === 'left').length} item(s)
               </span>
@@ -385,7 +396,7 @@ function DualCompartmentViewer({ capture, midpointX = 0.5, showOverlay = true, o
           <div className="compartment-box">
             <div className="compartment-box-label">Right Compartment (Metal)</div>
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
-              <WasteBadge value={capture.right_result || 'empty'} />
+              <WasteBadge value={rightClass} />
               <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>
                 {detections.filter((d) => d.compartment === 'right').length} item(s)
               </span>
@@ -393,48 +404,41 @@ function DualCompartmentViewer({ capture, midpointX = 0.5, showOverlay = true, o
           </div>
         </div>
 
-        {/* Bounding box summary + Review & Segregation state */}
+        {/* Clean detection labels (e.g. Dry · 85%, Wet · 92%, Metal · 50%) */}
         <div
           style={{
             marginTop: '0.9rem',
             paddingTop: '0.85rem',
             borderTop: '1px solid var(--border-color)',
             display: 'flex',
-            justifyContent: 'space-between',
-            alignItems: 'center',
             flexWrap: 'wrap',
-            gap: '0.5rem',
+            gap: '0.4rem',
+            alignItems: 'center',
           }}
         >
-          <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.35rem', alignItems: 'center' }}>
-            <span style={{ fontSize: '0.76rem', color: 'var(--text-muted)', marginRight: '0.25rem' }}>Detections:</span>
-            {detections.length === 0 ? (
-              <WasteBadge value="empty" />
-            ) : (
-              detections.map((d) => (
+          <span style={{ fontSize: '0.76rem', color: 'var(--text-muted)', marginRight: '0.25rem' }}>Detections:</span>
+          {detections.length === 0 ? (
+            <WasteBadge value="empty" />
+          ) : (
+            detections.map((d) => {
+              const cls = (d.final_class || d.ai_class || '').toLowerCase();
+              const pct = (d.ai_confidence * 100).toFixed(0);
+              return (
                 <span
                   key={d.id}
                   className={`badge ${
-                    (d.final_class || d.ai_class) === 'metal'
+                    cls === 'metal'
                       ? 'badge-metal'
-                      : (d.final_class || d.ai_class) === 'dry'
+                      : cls === 'dry'
                       ? 'badge-dry'
                       : 'badge-wet'
                   }`}
                 >
-                  {(d.final_class || d.ai_class || '').toUpperCase()} {(d.ai_confidence * 100).toFixed(1)}% ({d.compartment || '?'})
+                  {formatClassTitle(cls)} · {pct}%
                 </span>
-              ))
-            )}
-          </div>
-
-          <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', flexWrap: 'wrap' }}>
-            {!['empty/empty', 'dry/empty', 'wet/empty', 'empty/metal', 'dry/metal', 'wet/metal'].includes(
-              `${(capture.left_result || 'empty').toLowerCase()}/${(capture.right_result || 'empty').toLowerCase()}`
-            ) && <span className="badge badge-conflict">UNSUPPORTED ARRANGEMENT</span>}
-            <span className="status-pill online">APPROVED</span>
-            <SegregationBadge status={capture.segregation_status} />
-          </div>
+              );
+            })
+          )}
         </div>
       </div>
     </div>
@@ -637,13 +641,13 @@ function SensorActuatorSection({ sensorData, sensorStatus }) {
   );
 }
 
-function RecentActivityTable({ captures, onViewImage, subtitle = 'Approved classifications only' }) {
+function RecentActivityTable({ captures, onViewImage, subtitle = 'Latest waste detections', publicMode = false }) {
   return (
     <div className="card">
       <div className="card-header">
         <span className="section-title">
           <Layers size={18} color="var(--primary)" />
-          Recent Segregation Activity
+          Recent Waste Detection Activity
         </span>
         <span style={{ fontSize: '0.78rem', color: 'var(--text-muted)' }}>
           {subtitle}
@@ -656,39 +660,49 @@ function RecentActivityTable({ captures, onViewImage, subtitle = 'Approved class
               <th>Timestamp</th>
               <th>Left Compartment</th>
               <th>Right Compartment</th>
-              <th>Review Status</th>
-              <th>Physical Segregation</th>
+              {!publicMode && <th>Review Status</th>}
+              {!publicMode && <th>Physical Segregation</th>}
               <th>Image</th>
             </tr>
           </thead>
           <tbody>
             {(!captures || captures.length === 0) ? (
               <tr>
-                <td colSpan={6} style={{ textAlign: 'center', padding: '2rem', color: 'var(--text-muted)' }}>
-                  No activity records yet.
+                <td colSpan={publicMode ? 4 : 6} style={{ textAlign: 'center', padding: '2rem', color: 'var(--text-muted)' }}>
+                  {publicMode ? 'Ready to detect waste.' : 'No activity records yet.'}
                 </td>
               </tr>
             ) : (
               captures.map((cap) => {
                 const statusVal = (cap.status || 'approved').toLowerCase();
                 const statusClass = statusVal === 'approved' ? 'online' : statusVal === 'rejected' ? 'offline' : 'pending';
+                const leftVal = publicMode
+                  ? normalizePublicCompartment(cap.left_result, cap.detections, 'left')
+                  : (cap.left_final_class || cap.left_result || 'empty');
+                const rightVal = publicMode
+                  ? normalizePublicCompartment(cap.right_result, cap.detections, 'right')
+                  : (cap.right_final_class || cap.right_result || 'empty');
                 return (
                   <tr key={cap.id}>
                     <td style={{ fontFamily: 'var(--font-mono)', fontSize: '0.8rem' }}>
                       {new Date(cap.captured_at).toLocaleString()}
                     </td>
                     <td>
-                      <WasteBadge value={cap.left_final_class || cap.left_result || 'empty'} />
+                      <WasteBadge value={leftVal} />
                     </td>
                     <td>
-                      <WasteBadge value={cap.right_final_class || cap.right_result || 'empty'} />
+                      <WasteBadge value={rightVal} />
                     </td>
-                    <td>
-                      <span className={`status-pill ${statusClass}`}>{statusVal.toUpperCase()}</span>
-                    </td>
-                    <td>
-                      <SegregationBadge status={cap.segregation_status} />
-                    </td>
+                    {!publicMode && (
+                      <td>
+                        <span className={`status-pill ${statusClass}`}>{statusVal.toUpperCase()}</span>
+                      </td>
+                    )}
+                    {!publicMode && (
+                      <td>
+                        <SegregationBadge status={cap.segregation_status} />
+                      </td>
+                    )}
                     <td>
                       <button
                         className="btn btn-secondary"
@@ -805,9 +819,6 @@ function PublicDashboard({ navigate }) {
           <button className="btn btn-secondary" onClick={() => navigate('/presentation')}>
             <Presentation size={14} /> Presentation
           </button>
-          <button className="btn btn-primary" onClick={() => navigate('/admin')}>
-            <Lock size={14} /> Admin
-          </button>
         </div>
       </header>
 
@@ -829,9 +840,7 @@ function PublicDashboard({ navigate }) {
               <Layers size={18} color="var(--primary)" />
             </div>
             <div className="metric-value">{stats.total_waste_items}</div>
-            <div className="metric-footer">
-              {stats.completed_segregation_events} physical sorts · {stats.pending_captures} pending review
-            </div>
+            <div className="metric-footer">Classified waste items</div>
           </div>
 
           <div className="metric-card">
@@ -884,7 +893,7 @@ function PublicDashboard({ navigate }) {
                   <BarChart3 size={18} color="var(--primary)" />
                   Waste Distribution
                 </span>
-                <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>Approved items</span>
+                <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>All detected items</span>
               </div>
               <div className="card-body">
                 <WasteDoughnutChart distribution={stats.waste_distribution} total={stats.total_waste_items} />
@@ -910,7 +919,7 @@ function PublicDashboard({ navigate }) {
         <SensorActuatorSection sensorData={sensorData} sensorStatus={sensorStatus} />
 
         {/* F. Recent Activity Table */}
-        <RecentActivityTable captures={captures} onViewImage={setSelectedImage} />
+        <RecentActivityTable captures={captures} onViewImage={setSelectedImage} publicMode={true} />
       </main>
 
       {selectedImage && (
@@ -991,9 +1000,7 @@ function PresentationDashboard({ navigate }) {
               <Layers size={18} color="var(--primary)" />
             </div>
             <div className="metric-value">{stats.total_waste_items}</div>
-            <div className="metric-footer">
-              {stats.completed_segregation_events} physical sorts · {stats.pending_captures} pending review
-            </div>
+            <div className="metric-footer">Classified waste items</div>
           </div>
 
           <div className="metric-card">
@@ -1074,7 +1081,7 @@ function PresentationDashboard({ navigate }) {
         <SensorActuatorSection sensorData={PRESENTATION_SENSORS} sensorStatus={PRESENTATION_SENSOR_STATUS} />
 
         {/* F. Recent Activity Table */}
-        <RecentActivityTable captures={captures} onViewImage={setSelectedImage} />
+        <RecentActivityTable captures={captures} onViewImage={setSelectedImage} publicMode={true} />
       </main>
 
       {selectedImage && (
