@@ -33,13 +33,13 @@
 
 #define SERIAL_BAUD 9600
 
-// Calibrated servo positions: Closed = 80 deg, Open 1 = 15 deg, Open 2 = 165 deg.
+// Calibrated servo positions: Closed = 83 deg, Open 1 = 15 deg, Open 2 = 165 deg.
 #define SERVO_STARTUP_ATTACH 1
-#define SERVO_STARTUP_ANGLE  80
+#define SERVO_STARTUP_ANGLE  83
 
-// Detach servo after settling (1000 ms) to eliminate continuous servo jitter
+// Detach servo after settling (100 ms) to eliminate continuous servo jitter
 #define DETACH_SERVO_ON_IDLE 1
-#define SERVO_SETTLE_MS      1000
+#define SERVO_SETTLE_MS      100
 
 // ================= PIN DEFINITIONS =================
 
@@ -75,7 +75,7 @@ const byte stepSequence[4][4] = {
 
 int stepIndex = 0;
 int stepDirection = 1;
-int stepperSpeed = 5;  // 1 to 10 RPM
+int stepperSpeed = 3;  // Default 3 RPM (range 1 to 10 RPM)
 
 long stepsRemaining = 0;
 long completedSteps = 0;
@@ -288,6 +288,24 @@ void processCommand(char* line) {
 
   if (strcmp(command, "PING") == 0) {
     sendAck("PING", 0, true, F("PONG - Arduino sensor controller ready"), true);
+    return;
+  }
+
+  if (strcmp(command, "STOP") == 0) {
+    stepperBusy = false;
+    stepsRemaining = 0;
+    releaseStepper();
+    sendAck("STOP", 0, true, F("Emergency stop executed"), true);
+    return;
+  }
+
+  if (strcmp(command, "ZERO") == 0) {
+    if (stepperBusy) {
+      sendAck("ZERO", 0, false, F("Cannot zero while stepper is moving"), false);
+      return;
+    }
+    completedSteps = 0;
+    sendAck("ZERO", 0, true, F("Stepper zero reference reset"), false);
     return;
   }
 

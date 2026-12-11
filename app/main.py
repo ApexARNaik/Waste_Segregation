@@ -12,9 +12,11 @@ from pydantic import BaseModel, Field
 from app.auto_approval import auto_approval_worker
 from app.camera.serial_worker import camera_worker
 from app.config import settings
+from app.sensors.segregation import segregation_coordinator
 from app.sensors.serial_service import sensor_service
 from app.database import (
     approve_capture,
+    clear_approval_listeners,
     correct_capture_compartments,
     correct_detection_class,
     get_capture_by_id,
@@ -25,6 +27,7 @@ from app.database import (
     init_db,
     list_captures,
     list_public_captures,
+    register_approval_listener,
     reject_capture,
     update_runtime_config,
     update_segregation_status,
@@ -59,12 +62,14 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     else:
         sensor_service.set_ir_trigger_callback(None)
     sensor_service.start()
-    # 6. Start server-side automatic approval worker
+    # 6. Register segregation state machine on capture approval & start auto-approval worker
+    register_approval_listener(segregation_coordinator.enqueue_capture)
     auto_approval_worker.start()
 
     yield
 
     # Shutdown
+    clear_approval_listeners()
     auto_approval_worker.stop()
     sensor_service.set_ir_trigger_callback(None)
     sensor_service.stop()
@@ -259,6 +264,10 @@ class RuntimeConfigUpdateRequest(BaseModel):
     show_compartment_overlay: Optional[bool] = Field(None, description="Display compartment divider overlay")
     model_confidence: Optional[float] = Field(None, ge=0.05, le=0.95, description="YOLO confidence threshold")
     uncertain_confidence_threshold: Optional[float] = Field(None, ge=0.05, le=0.95, description="Uncertainty review threshold")
+    auto_segregation_enabled: Optional[bool] = Field(None, description="Enable automatic physical segregation after approval")
+    left_open_angle: Optional[int] = Field(None, ge=0, le=180, description="Servo angle to open left compartment (default 15)")
+    right_open_angle: Optional[int] = Field(None, ge=0, le=180, description="Servo angle to open right compartment (default 165)")
+    independent_discharge_confirmed: Optional[bool] = Field(None, description="Confirm independent dual-compartment discharge")
 
 
 
@@ -615,8 +624,53 @@ def put_admin_runtime_config(
 ) -> Dict[str, Any]:
     """Persist runtime sensor calibration and compartment boundary configuration."""
     updates = payload.model_dump(exclude_unset=True)
+    if updates.get("auto_segregation_enabled") is True:
+        current = get_runtime_config()
+        if not current.get("dry_zero_established", False):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Establish Dry bin zero reference before enabling automatic segregation.",
+            )
     updated = update_runtime_config(updates)
     return {"runtime_config": updated}
+
+
+@app.get("/api/admin/segregation/status", tags=["Segregation"])
+def get_admin_segregation_status(
+    current_admin: dict = Depends(require_admin),
+) -> Dict[str, Any]:
+    """Return automatic segregation state machine status, stepper position, and calibration."""
+    return segregation_coordinator.get_status()
+
+
+@app.post("/api/admin/segregation/stop", tags=["Segregation"])
+def emergency_stop_segregation(
+    current_admin: dict = Depends(require_admin),
+) -> Dict[str, Any]:
+    """Emergency software stop: halts automatic segregation and sends STOP to Arduino."""
+    return segregation_coordinator.emergency_stop()
+
+
+@app.post("/api/admin/segregation/recover", tags=["Segregation"])
+def recover_segregation(
+    current_admin: dict = Depends(require_admin),
+) -> Dict[str, Any]:
+    """Clear emergency stop or error state to allow normal operations."""
+    try:
+        return segregation_coordinator.clear_emergency_stop()
+    except RuntimeError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc))
+
+
+@app.post("/api/admin/segregation/zero", tags=["Segregation"])
+def establish_dry_bin_zero(
+    current_admin: dict = Depends(require_admin),
+) -> Dict[str, Any]:
+    """Establish current stepper position as the Dry bin (0 deg) zero reference."""
+    try:
+        return segregation_coordinator.establish_dry_zero()
+    except RuntimeError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
 
 
 @app.post("/api/admin/model/reload", tags=["Admin"])
@@ -689,6 +743,11 @@ def set_servo_angle(
     current_admin: dict = Depends(require_admin),
 ) -> Dict[str, Any]:
     """Admin command to set servo motor position (0-180 degrees)."""
+    if segregation_coordinator.is_busy:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Automatic segregation cycle in progress. Stop or wait before manual commands.",
+        )
     if not sensor_service.is_connected:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -715,6 +774,11 @@ def rotate_stepper(
     current_admin: dict = Depends(require_admin),
 ) -> Dict[str, Any]:
     """Admin command to rotate stepper motor by relative degrees (-360 to 360)."""
+    if segregation_coordinator.is_busy:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Automatic segregation cycle in progress. Stop or wait before manual commands.",
+        )
     if not sensor_service.is_connected:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,

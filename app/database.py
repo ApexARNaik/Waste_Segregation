@@ -3,8 +3,21 @@ import sqlite3
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Optional, Union, Dict, Any, List
+from typing import Optional, Union, Dict, Any, List, Callable
 from app.config import settings
+
+_approval_listeners: List[Callable[[Dict[str, Any]], None]] = []
+
+
+def register_approval_listener(listener: Callable[[Dict[str, Any]], None]) -> None:
+    """Register a callback invoked when a pending capture transitions to approved."""
+    if listener not in _approval_listeners:
+        _approval_listeners.append(listener)
+
+
+def clear_approval_listeners() -> None:
+    """Remove all registered approval listeners."""
+    _approval_listeners.clear()
 
 SCHEMA_SQL = """
 PRAGMA foreign_keys = ON;
@@ -303,6 +316,7 @@ def approve_capture(
 
     conn = get_connection(db_path)
     now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    transitioned = False
     try:
         with conn:
             cursor = conn.cursor()
@@ -352,6 +366,7 @@ def approve_capture(
             )
 
             if cursor.rowcount > 0:
+                transitioned = True
                 event_id = str(uuid.uuid4())
                 cursor.execute(
                     """
@@ -361,7 +376,14 @@ def approve_capture(
                     (event_id, capture_id, approval_mode, effective_reviewer, effective_note),
                 )
 
-        return get_capture_by_id(capture_id, db_path=db_path)
+        result = get_capture_by_id(capture_id, db_path=db_path)
+        if transitioned and result:
+            for listener in list(_approval_listeners):
+                try:
+                    listener(result)
+                except Exception:
+                    pass
+        return result
     finally:
         conn.close()
 
@@ -423,6 +445,7 @@ def reject_capture(
     """
     conn = get_connection(db_path)
     now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    transitioned = False
     try:
         with conn:
             cursor = conn.cursor()
@@ -711,6 +734,12 @@ def get_runtime_config(db_path: Optional[Union[Path, str]] = None) -> Dict[str, 
         "show_compartment_overlay": settings.SHOW_COMPARTMENT_OVERLAY,
         "model_confidence": settings.MODEL_CONFIDENCE,
         "uncertain_confidence_threshold": settings.UNCERTAIN_CONFIDENCE_THRESHOLD,
+        "auto_segregation_enabled": False,
+        "dry_zero_established": False,
+        "dry_zero_offset_deg": 0,
+        "left_open_angle": settings.SERVO_LEFT_OPEN_ANGLE,
+        "right_open_angle": settings.SERVO_RIGHT_OPEN_ANGLE,
+        "independent_discharge_confirmed": True,
     }
     conn = get_connection(db_path)
     try:
@@ -742,6 +771,12 @@ def update_runtime_config(
         "show_compartment_overlay",
         "model_confidence",
         "uncertain_confidence_threshold",
+        "auto_segregation_enabled",
+        "dry_zero_established",
+        "dry_zero_offset_deg",
+        "left_open_angle",
+        "right_open_angle",
+        "independent_discharge_confirmed",
     }
     conn = get_connection(db_path)
     try:

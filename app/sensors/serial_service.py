@@ -74,6 +74,7 @@ class SensorSerialService:
         self._connected: bool = False
         self._last_telemetry_monotonic: Optional[float] = None
         self._last_telemetry_iso: Optional[str] = None
+        self._last_uptime_ms: Optional[int] = None
         self._last_error: Optional[str] = None
 
         # Debounced rising-edge IR trigger state (Arduino D3)
@@ -220,6 +221,11 @@ class SensorSerialService:
         with self._lock:
             self._last_telemetry_monotonic = time.monotonic()
             self._last_telemetry_iso = datetime.now(timezone.utc).isoformat()
+            if "uptime_ms" in data and data["uptime_ms"] is not None:
+                try:
+                    self._last_uptime_ms = int(data["uptime_ms"])
+                except (TypeError, ValueError):
+                    pass
 
             # Update sensors (handle native 10-bit rain_analog_raw and scaled 12-bit rain_analog)
             for key in [
@@ -399,6 +405,7 @@ class SensorSerialService:
                 "connected": True,
                 "last_update": last_update,
                 "stale": False,
+                "uptime_ms": self._last_uptime_ms,
                 "sensors": dict(self._sensors),
                 "actuators": dict(self._actuators),
             }

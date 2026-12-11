@@ -118,6 +118,26 @@ class Settings:
         self.WET_COMPARTMENT = os.getenv("WET_COMPARTMENT", "left").strip().lower()
         self.METAL_COMPARTMENT = os.getenv("METAL_COMPARTMENT", "right").strip().lower()
 
+        # Calibrated Automatic Segregation Hardware Constants (configurable via .env)
+        self.SERVO_CLOSED_ANGLE = int(os.getenv("SERVO_CLOSED_ANGLE", "83"))
+        self.SERVO_LEFT_OPEN_ANGLE = int(os.getenv("SERVO_LEFT_OPEN_ANGLE", "15"))
+        self.SERVO_RIGHT_OPEN_ANGLE = int(os.getenv("SERVO_RIGHT_OPEN_ANGLE", "165"))
+        self.SERVO_SETTLE_MS = int(os.getenv("SERVO_SETTLE_MS", "100"))
+        self.STEPPER_DRY_ANGLE = int(os.getenv("STEPPER_DRY_ANGLE", "0"))
+        self.STEPPER_WET_ANGLE = int(os.getenv("STEPPER_WET_ANGLE", "160"))
+        self.STEPPER_METAL_ANGLE = int(os.getenv("STEPPER_METAL_ANGLE", "-20"))
+        self.STEPPER_SPEED_RPM = int(os.getenv("STEPPER_SPEED_RPM", "3"))
+        self.WASTE_DISCHARGE_SECONDS = float(os.getenv("WASTE_DISCHARGE_SECONDS", "2"))
+
+        # Legacy aliases
+        self.SERVO_OPEN_ANGLE_1 = self.SERVO_LEFT_OPEN_ANGLE
+        self.SERVO_OPEN_ANGLE_2 = self.SERVO_RIGHT_OPEN_ANGLE
+        self.BIN_ANGLE_DRY = self.STEPPER_DRY_ANGLE
+        self.BIN_ANGLE_WET = self.STEPPER_WET_ANGLE
+        self.BIN_ANGLE_METAL = self.STEPPER_METAL_ANGLE
+        self.STEPPER_DEFAULT_RPM = self.STEPPER_SPEED_RPM
+        self.SEGREGATION_DISCHARGE_SECONDS = self.WASTE_DISCHARGE_SECONDS
+
         self.RAW_IMAGES_DIR = self.BASE_DIR / "data" / "images" / "raw"
         self.PREDICTIONS_IMAGES_DIR = self.BASE_DIR / "data" / "images" / "predictions"
         self.FRONTEND_DIST_DIR = self.BASE_DIR / "frontend" / "dist"

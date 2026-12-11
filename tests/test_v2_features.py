@@ -518,3 +518,149 @@ def test_auto_approval_countdown_idempotency_and_corrections(isolated_db):
     assert get_capture_by_id(cid_rejected, db_path=isolated_db)["status"] == "rejected"
     assert get_capture_by_id(cid_failed, db_path=isolated_db)["status"] == "pending"
     assert get_capture_by_id(cid_future, db_path=isolated_db)["status"] == "pending"
+
+
+def test_stepper_relative_rotation_modulo_360():
+    from app.sensors.segregation import compute_relative_rotation
+    assert compute_relative_rotation(0, 160) == 160
+    assert compute_relative_rotation(0, -20) == -20
+    assert compute_relative_rotation(160, 0) == -160
+    assert compute_relative_rotation(-20, 0) == 20
+    assert compute_relative_rotation(350, 10) == 20
+    assert compute_relative_rotation(10, 350) == -20
+
+
+def test_segregation_requires_dry_zero_before_enabling(isolated_db, auth_headers):
+    from app.database import get_runtime_config
+    with patch.object(settings, "DB_PATH", isolated_db):
+        cfg = get_runtime_config(db_path=isolated_db)
+        assert cfg["auto_segregation_enabled"] is False
+        assert cfg["dry_zero_established"] is False
+        assert cfg["left_open_angle"] == 15
+        assert cfg["right_open_angle"] == 165
+
+        client = TestClient(app)
+        resp = client.put(
+            "/api/admin/config",
+            headers=auth_headers,
+            json={"auto_segregation_enabled": True},
+        )
+        assert resp.status_code == 400
+        assert "Dry bin zero" in resp.json()["detail"]
+
+
+def test_dual_compartment_segregation_sequence_and_empty_skip(isolated_db):
+    from app.database import update_runtime_config
+    from app.sensors.segregation import SegregationCoordinator
+
+    with patch.object(settings, "DB_PATH", isolated_db):
+        update_runtime_config({
+            "auto_segregation_enabled": True,
+            "dry_zero_established": True,
+            "dry_zero_offset_deg": 0,
+            "left_open_angle": 15,
+            "right_open_angle": 165,
+            "independent_discharge_confirmed": True,
+        }, db_path=isolated_db)
+
+        coord = SegregationCoordinator(discharge_seconds=0.05, stepper_timeout=2.0)
+        sent_commands = []
+        current_est = [0]
+
+        def fake_get_latest():
+            return {
+                "connected": True,
+                "stale": False,
+                "uptime_ms": 5000,
+                "sensors": {},
+                "actuators": {
+                    "servo_angle": 83,
+                    "stepper_angle_estimated": current_est[0],
+                    "stepper_speed_rpm": 3,
+                    "stepper_busy": False,
+                },
+            }
+
+        def fake_send_command(cmd, val, timeout=3.0):
+            sent_commands.append((cmd, val))
+            if cmd == "STEPPER":
+                current_est[0] += int(val)
+            return {"type": "ack", "command": cmd, "value": val, "success": True, "message": "OK"}
+
+        with patch("app.sensors.segregation.sensor_service.get_latest", side_effect=fake_get_latest), \
+             patch("app.sensors.segregation.sensor_service.send_command", side_effect=fake_send_command):
+            # 1. Empty / Empty capture -> no motor commands
+            cid_empty = create_capture_with_detections(
+                image_path="e.jpg", prediction_image_path="ep.jpg", model_id="v2",
+                left_result="empty", right_result="empty", db_path=isolated_db,
+            )
+            cap_empty = approve_capture(cid_empty, db_path=isolated_db)
+            coord._run_cycle(cap_empty)
+            assert sent_commands == []
+            assert get_capture_by_id(cid_empty, db_path=isolated_db)["segregation_status"] == "skipped"
+
+            # 2. Wet / Metal capture -> left first (160 deg, open 15), then right (-20 deg, open 165)
+            cid_dual = create_capture_with_detections(
+                image_path="d.jpg", prediction_image_path="dp.jpg", model_id="v2",
+                left_result="wet", right_result="metal", db_path=isolated_db,
+            )
+            cap_dual = approve_capture(cid_dual, db_path=isolated_db)
+            coord._run_cycle(cap_dual)
+
+            assert sent_commands == [
+                ("SERVO", 83),
+                ("STEPPER", 160),
+                ("SERVO", 15),
+                ("SERVO", 83),
+                ("SERVO", 83),
+                ("STEPPER", 180),  # shortest path from 160 to -20 (equiv 340) mod 360
+                ("SERVO", 165),
+                ("SERVO", 83),
+            ]
+            assert get_capture_by_id(cid_dual, db_path=isolated_db)["segregation_status"] == "completed"
+            assert coord.state == "idle"
+
+
+def test_segregation_aborts_on_stepper_failure_without_opening_trap_door(isolated_db):
+    from app.database import update_runtime_config
+    from app.sensors.segregation import SegregationCoordinator
+
+    with patch.object(settings, "DB_PATH", isolated_db):
+        update_runtime_config({
+            "auto_segregation_enabled": True,
+            "dry_zero_established": True,
+            "dry_zero_offset_deg": 0,
+            "left_open_angle": 15,
+            "right_open_angle": 165,
+        }, db_path=isolated_db)
+
+        coord = SegregationCoordinator(discharge_seconds=0.05, stepper_timeout=1.0)
+        sent_commands = []
+
+        def fake_get_latest():
+            return {
+                "connected": True,
+                "stale": False,
+                "uptime_ms": 5000,
+                "actuators": {"stepper_angle_estimated": 0, "stepper_busy": False},
+            }
+
+        def fake_send_command(cmd, val, timeout=3.0):
+            sent_commands.append((cmd, val))
+            if cmd == "STEPPER":
+                return {"type": "ack", "command": "STEPPER", "value": val, "success": False, "message": "Stepper fault"}
+            return {"type": "ack", "command": cmd, "value": val, "success": True, "message": "OK"}
+
+        with patch("app.sensors.segregation.sensor_service.get_latest", side_effect=fake_get_latest), \
+             patch("app.sensors.segregation.sensor_service.send_command", side_effect=fake_send_command):
+            cid = create_capture_with_detections(
+                image_path="w.jpg", prediction_image_path="wp.jpg", model_id="v2",
+                left_result="wet", right_result="empty", db_path=isolated_db,
+            )
+            cap = approve_capture(cid, db_path=isolated_db)
+            coord._run_cycle(cap)
+
+            # Must NOT have issued SERVO 15 (trap door open) after STEPPER failed!
+            assert ("SERVO", 15) not in sent_commands
+            assert coord.state == "error"
+            assert "Stepper command rejected" in (coord.last_error or "")

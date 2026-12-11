@@ -1140,11 +1140,12 @@ function AdminDashboard({ navigate }) {
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [autoApprovalInfo, setAutoApprovalInfo] = useState({ enabled: true, delay_seconds: 5 });
 
-  // Actuator control states
-  const [servoAngle, setServoAngle] = useState(80);
+  // Actuator & Segregation control states
+  const [servoAngle, setServoAngle] = useState(83);
   const [stepperAngle, setStepperAngle] = useState(90);
-  const [stepperSpeed, setStepperSpeed] = useState(5);
+  const [stepperSpeed, setStepperSpeed] = useState(3);
   const [actuatorLoading, setActuatorLoading] = useState(false);
+  const [segregationStatus, setSegregationStatus] = useState(null);
 
   const handleLogin = async (e) => {
     e.preventDefault();
@@ -1177,11 +1178,12 @@ function AdminDashboard({ navigate }) {
     if (!token) return;
     try {
       const headers = { Authorization: `Bearer ${token}` };
-      const [dashRes, pendingRes, allRes, cfgRes, sensorLatestRes, sensorStatusRes] = await Promise.all([
+      const [dashRes, pendingRes, allRes, cfgRes, segRes, sensorLatestRes, sensorStatusRes] = await Promise.all([
         fetch('/api/admin/dashboard', { headers }),
         fetch('/api/admin/captures?status=pending&limit=50', { headers }),
         fetch('/api/admin/captures?limit=50', { headers }),
         fetch('/api/admin/config', { headers }),
+        fetch('/api/admin/segregation/status', { headers }),
         fetch('/api/sensors/latest'),
         fetch('/api/sensors/status'),
       ]);
@@ -1211,6 +1213,7 @@ function AdminDashboard({ navigate }) {
       }
       if (sensorLatestRes.ok) setAdminSensorData(await sensorLatestRes.json());
       if (sensorStatusRes.ok) setAdminSensorStatus(await sensorStatusRes.json());
+      if (segRes.ok) setSegregationStatus(await segRes.json());
     } catch (err) {
       console.error('Failed to load admin data:', err);
     }
@@ -1322,6 +1325,35 @@ function AdminDashboard({ navigate }) {
     } finally {
       setActuatorLoading(false);
     }
+  };
+
+  const handleSegregationAction = async (endpoint, method = 'POST', body = null, okMsg = 'Updated') => {
+    setActionMessage(null);
+    try {
+      const res = await fetch(endpoint, {
+        method,
+        headers: {
+          ...(body ? { 'Content-Type': 'application/json' } : {}),
+          Authorization: `Bearer ${token}`,
+        },
+        body: body ? JSON.stringify(body) : undefined,
+      });
+      const data = await res.json();
+      if (res.ok) {
+        setActionMessage({ type: 'success', text: okMsg });
+        fetchAdminData();
+      } else {
+        setActionMessage({ type: 'error', text: data.detail || 'Segregation action failed' });
+      }
+    } catch (err) {
+      setActionMessage({ type: 'error', text: err.message });
+    }
+  };
+
+  const computeShortestRelativeDeg = (currentDeg, targetDeg) => {
+    let diff = ((targetDeg - currentDeg) % 360 + 360) % 360;
+    if (diff > 180) diff -= 360;
+    return diff;
   };
 
   const handleSaveConfig = async (e) => {
@@ -1763,7 +1795,7 @@ function AdminDashboard({ navigate }) {
           </div>
         )}
 
-        {/* 3. MANUAL ACTUATOR CONTROLS */}
+        {/* 3. MANUAL ACTUATOR CONTROLS & AUTOMATIC SEGREGATION */}
         {activeTab === 'actuators' && (
           <div>
             {!arduinoOnline && (
@@ -1774,6 +1806,151 @@ function AdminDashboard({ navigate }) {
                 </span>
               </div>
             )}
+
+            {/* Compact Automatic Segregation Control Panel */}
+            <div className="card" style={{ marginBottom: '1.25rem' }}>
+              <div className="card-header">
+                <span className="section-title">
+                  <RotateCw size={18} color="var(--primary)" />
+                  Automatic Segregation Control Panel
+                </span>
+                <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap', alignItems: 'center' }}>
+                  <span className={`status-pill ${segregationStatus?.auto_segregation_enabled ? 'online' : 'neutral'}`}>
+                    {segregationStatus?.auto_segregation_enabled ? 'AUTO SEGREGATION: ON' : 'AUTO SEGREGATION: OFF'}
+                  </span>
+                  <span className={`status-pill ${segregationStatus?.emergency_stopped ? 'offline' : segregationStatus?.busy ? 'pending' : 'online'}`}>
+                    STATE: {(segregationStatus?.state || 'idle').toUpperCase()}
+                  </span>
+                </div>
+              </div>
+
+              <div className="card-body" style={{ display: 'flex', flexDirection: 'column', gap: '0.9rem' }}>
+                {segregationStatus?.last_error && (
+                  <div className="callout callout-error" style={{ marginBottom: 0 }}>
+                    <AlertTriangle size={16} />
+                    <span>{segregationStatus.last_error}</span>
+                  </div>
+                )}
+
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: '0.75rem', fontSize: '0.82rem' }}>
+                  <div className="compartment-box">
+                    <div className="compartment-box-label">Estimated Stepper Position</div>
+                    <div style={{ fontFamily: 'var(--font-mono)', fontWeight: 700, fontSize: '1.05rem' }}>
+                      {segregationStatus?.estimated_stepper_position_deg !== null && segregationStatus?.estimated_stepper_position_deg !== undefined
+                        ? `${segregationStatus.estimated_stepper_position_deg}°`
+                        : '—'}
+                    </div>
+                    <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>
+                      Dry Zero: {segregationStatus?.dry_zero_established ? 'Established' : 'Not Set (Required)'}
+                    </div>
+                  </div>
+
+                  <div className="compartment-box">
+                    <div className="compartment-box-label">Target Bin &amp; Progress</div>
+                    <div style={{ fontWeight: 700 }}>
+                      {segregationStatus?.target_bin ? segregationStatus.target_bin.toUpperCase() : 'NONE'}
+                    </div>
+                    <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>
+                      {segregationStatus?.progress_message || 'Ready'}
+                    </div>
+                  </div>
+
+                  <div className="compartment-box">
+                    <div className="compartment-box-label">Opening Angles (Calibrated)</div>
+                    <div style={{ display: 'flex', gap: '0.4rem', marginTop: '0.25rem' }}>
+                      <select
+                        className="form-select"
+                        value={segregationStatus?.left_open_angle ?? 15}
+                        onChange={(e) =>
+                          handleSegregationAction('/api/admin/config', 'PUT', { left_open_angle: Number(e.target.value) }, 'Left opening angle updated.')
+                        }
+                      >
+                        <option value={15}>Left: 15°</option>
+                        <option value={165}>Left: 165°</option>
+                      </select>
+                      <select
+                        className="form-select"
+                        value={segregationStatus?.right_open_angle ?? 165}
+                        onChange={(e) =>
+                          handleSegregationAction('/api/admin/config', 'PUT', { right_open_angle: Number(e.target.value) }, 'Right opening angle updated.')
+                        }
+                      >
+                        <option value={165}>Right: 165°</option>
+                        <option value={15}>Right: 15°</option>
+                      </select>
+                    </div>
+                  </div>
+                </div>
+
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.6rem' }}>
+                  <label style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', fontSize: '0.8rem', fontWeight: 600 }}>
+                    <input
+                      type="checkbox"
+                      checked={Boolean(segregationStatus?.independent_discharge_confirmed)}
+                      onChange={(e) =>
+                        handleSegregationAction(
+                          '/api/admin/config',
+                          'PUT',
+                          { independent_discharge_confirmed: e.target.checked },
+                          'Dual-compartment discharge setting updated.'
+                        )
+                      }
+                    />
+                    Independent dual-compartment discharge confirmed
+                  </label>
+
+                  <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
+                    <button
+                      type="button"
+                      className="btn btn-secondary"
+                      disabled={!arduinoOnline || segregationStatus?.busy}
+                      onClick={() =>
+                        handleSegregationAction('/api/admin/segregation/zero', 'POST', null, 'Dry bin zero reference established (0°).')
+                      }
+                    >
+                      Set Dry Zero Reference
+                    </button>
+
+                    <button
+                      type="button"
+                      className={`btn ${segregationStatus?.auto_segregation_enabled ? 'btn-secondary' : 'btn-primary'}`}
+                      onClick={() =>
+                        handleSegregationAction(
+                          '/api/admin/config',
+                          'PUT',
+                          { auto_segregation_enabled: !segregationStatus?.auto_segregation_enabled },
+                          `Automatic segregation ${!segregationStatus?.auto_segregation_enabled ? 'enabled' : 'disabled'}.`
+                        )
+                      }
+                    >
+                      {segregationStatus?.auto_segregation_enabled ? 'Disable Auto Segregation' : 'Enable Auto Segregation'}
+                    </button>
+
+                    <button
+                      type="button"
+                      className="btn btn-danger"
+                      onClick={() =>
+                        handleSegregationAction('/api/admin/segregation/stop', 'POST', null, 'Emergency software stop activated.')
+                      }
+                    >
+                      Emergency Stop
+                    </button>
+
+                    {(segregationStatus?.emergency_stopped || segregationStatus?.state === 'error' || segregationStatus?.state === 'aborted') && (
+                      <button
+                        type="button"
+                        className="btn btn-success"
+                        onClick={() =>
+                          handleSegregationAction('/api/admin/segregation/recover', 'POST', null, 'Segregation state recovered to Ready.')
+                        }
+                      >
+                        Clear / Recover
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
+            </div>
 
             <div className="actuator-grid">
               <div className="actuator-control-card">
@@ -1790,7 +1967,7 @@ function AdminDashboard({ navigate }) {
                     value={servoAngle}
                     onChange={(e) => setServoAngle(Number(e.target.value))}
                     style={{ flex: 1 }}
-                    disabled={actuatorLoading || !arduinoOnline}
+                    disabled={actuatorLoading || !arduinoOnline || segregationStatus?.busy}
                   />
                   <input
                     type="number"
@@ -1800,19 +1977,19 @@ function AdminDashboard({ navigate }) {
                     max="180"
                     value={servoAngle}
                     onChange={(e) => setServoAngle(Math.max(0, Math.min(180, Number(e.target.value))))}
-                    disabled={actuatorLoading || !arduinoOnline}
+                    disabled={actuatorLoading || !arduinoOnline || segregationStatus?.busy}
                   />
                 </div>
                 <div className="preset-btn-group">
                   {[
                     { angle: 15, label: 'Open 1 (15°)' },
-                    { angle: 80, label: 'Close (80°)' },
+                    { angle: 83, label: 'Close (83°)' },
                     { angle: 165, label: 'Open 2 (165°)' },
                   ].map(({ angle, label }) => (
                     <button
                       key={angle}
                       className="preset-btn"
-                      disabled={actuatorLoading || !arduinoOnline}
+                      disabled={actuatorLoading || !arduinoOnline || segregationStatus?.busy}
                       onClick={() => {
                         setServoAngle(angle);
                         sendActuatorCommand('/api/admin/actuators/servo', { angle }, `Servo set to ${angle}°`);
@@ -1824,7 +2001,7 @@ function AdminDashboard({ navigate }) {
                 </div>
                 <button
                   className="btn btn-primary"
-                  disabled={actuatorLoading || !arduinoOnline}
+                  disabled={actuatorLoading || !arduinoOnline || segregationStatus?.busy}
                   onClick={() => sendActuatorCommand('/api/admin/actuators/servo', { angle: servoAngle }, `Servo set to ${servoAngle}°`)}
                 >
                   Set Servo to {servoAngle}°
@@ -1839,7 +2016,7 @@ function AdminDashboard({ navigate }) {
                 <div style={{ fontSize: '0.82rem', color: 'var(--text-secondary)' }}>
                   Estimated position:{' '}
                   <strong style={{ fontFamily: 'var(--font-mono)' }}>
-                    {adminSensorData?.actuators?.stepper_angle_estimated ?? '—'}°
+                    {segregationStatus?.estimated_stepper_position_deg ?? adminSensorData?.actuators?.stepper_angle_estimated ?? '—'}°
                   </strong>
                 </div>
                 <input
@@ -1849,14 +2026,35 @@ function AdminDashboard({ navigate }) {
                   max="360"
                   value={stepperAngle}
                   onChange={(e) => setStepperAngle(Math.max(-360, Math.min(360, Number(e.target.value))))}
-                  disabled={actuatorLoading || !arduinoOnline}
+                  disabled={actuatorLoading || !arduinoOnline || segregationStatus?.busy}
                 />
                 <div className="preset-btn-group">
-                  {[-90, -45, 45, 90, 180, 360].map((deg) => (
+                  {[
+                    { label: 'Dry (0°)', target: 0 },
+                    { label: 'Wet (160°)', target: 160 },
+                    { label: 'Metal (-20°)', target: -20 },
+                  ].map(({ label, target }) => (
+                    <button
+                      key={label}
+                      className="preset-btn"
+                      disabled={actuatorLoading || !arduinoOnline || segregationStatus?.busy}
+                      onClick={() => {
+                        const cur = segregationStatus?.estimated_stepper_position_deg ?? 0;
+                        const delta = computeShortestRelativeDeg(cur, target);
+                        setStepperAngle(delta);
+                        sendActuatorCommand('/api/admin/actuators/stepper', { angle: delta }, `Moved to ${label} (Δ ${delta}°)`);
+                      }}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+                <div className="preset-btn-group">
+                  {[-90, -45, 45, 90, 180].map((deg) => (
                     <button
                       key={deg}
                       className="preset-btn"
-                      disabled={actuatorLoading || !arduinoOnline}
+                      disabled={actuatorLoading || !arduinoOnline || segregationStatus?.busy}
                       onClick={() => {
                         setStepperAngle(deg);
                         sendActuatorCommand('/api/admin/actuators/stepper', { angle: deg }, `Stepper rotated ${deg}°`);
